@@ -993,13 +993,13 @@ priv fn ch_symbol(
             kind: .Symbol, weight: 1u8, pt_size, tint: .StyleInk, overlay,
         }, v.style(ui.Style { color: .Some(ink), hover_color: hover, inherit_hover: true }))
     } else {
-        // Keep icon-only actions legible on hosts without a symbols atlas.
+        // Keep icon-only actions legible on hosts without a symbols atlas. Every character is in DejaVu Sans, the basic Linux font.
         let glyph: str = match symbol {
             "plus" | "plus.square.on.square" | "plus.rectangle.on.rectangle" => "+",
             "gearshape" => "⚙",
             "globe" => "◍",
             "xmark" | "xmark.square" | "xmark.rectangle" => "×",
-            "magnifyingglass" => "⌕",
+            "magnifyingglass" => "⚲",
             "arrow.clockwise" => "↻",
             "checkmark.circle.fill" | "checkmark" => "✓",
             "exclamationmark.triangle.fill" => "!",
@@ -1009,7 +1009,7 @@ priv fn ch_symbol(
             "textformat" | "textformat.size" | "textformat.size.larger" | "textformat.size.smaller" => "A",
             "terminal" => ">",
             "doc.on.clipboard" => "▤",
-            "power" => "⏻",
+            "power" => "×",
             "circle.lefthalf.filled" => "◐",
             "slider.horizontal.3" => "≡",
             "arrow.right" | "arrow.right.to.line" => "→",
@@ -1022,7 +1022,7 @@ priv fn ch_symbol(
             "square.split.1x2" | "rectangle.split.1x2" => "⊟",
             "equal.square" => "=",
             "doc.on.doc" | "rectangle.stack" => "▣",
-            "arrow.up.left.and.arrow.down.right" => "⤢",
+            "arrow.up.left.and.arrow.down.right" => "↗",
             "macwindow.badge.plus" => "⊞",
             "square.grid.2x2" => "⊞",
             "folder" | "folder.badge.plus" => "▭",

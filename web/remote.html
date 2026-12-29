@@ -31,6 +31,7 @@ main{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(
 #view{flex:1;overflow:auto;padding:10px;position:relative;cursor:text;color:var(--fg)}
 #screen,#past{font-family:ui-monospace,"SF Mono",Menlo,"Cascadia Mono",Consolas,"DejaVu Sans Mono",monospace;font-size:var(--fs,13px);line-height:1.25;white-space:pre;font-variant-ligatures:none;margin:0}
 #past{color:var(--dim)}
+#screen{width:max-content;min-width:100%;box-sizing:border-box;padding-right:14px}
 .r{height:1.25em}
 .w{display:inline-block;width:2ch;overflow:hidden;vertical-align:top}
 .c{outline:1px solid var(--accent);outline-offset:-1px}
@@ -71,11 +72,13 @@ async function send(t){if(!control||!cur||!t)return;queue+=t;if(busy)return;busy
 function paint(i){const d=$("screen").children[i];if(!d)return;d.textContent="";let x=0;const put=(t,s,cell)=>{const e=el("span",(s[3]&64?"w":"")+(cell?" c":""),t);let f=s[1],b=s[2];if(s[3]&32){[f,b]=[b<0?"var(--tbg)":b,f<0?"var(--fg)":f]}const h=v=>typeof v=="string"?v:"#"+v.toString(16).padStart(6,"0");if(f!==-1)e.style.color=h(f);if(b!==-1)e.style.background=h(b);if(s[3]&1)e.style.fontWeight=700;if(s[3]&2)e.style.fontStyle="italic";if(s[3]&8)e.style.opacity=.65;const u=(s[3]&4?"underline ":"")+(s[3]&16?"line-through":"");if(u)e.style.textDecoration=u;d.append(e)};
 const cx=cursor[2]&&cursor[0]===i?cursor[1]:-1;for(const s of rows[i]||[]){if(s[3]&64){put(s[0],s,cx===x||cx===x+1);x+=2;continue}const g=[...s[0]];if(cx>=x&&cx<x+g.length){const k=cx-x;if(k)put(g.slice(0,k).join(""),s);put(g[k],s,true);if(k+1<g.length)put(g.slice(k+1).join(""),s)}else put(s[0],s);x+=g.length}
 if(cx>=x){if(cx>x)d.append(" ".repeat(cx-x));put(" ",["",-1,-1,0],true)}}
-function fit(){const v=$("view"),p=el("span",0,"0".repeat(50));p.style.cssText="font-size:100px;position:absolute;visibility:hidden";$("screen").append(p);const ch=p.getBoundingClientRect().width/50/100;p.remove();const f=Math.max(6,Math.min(16,(v.clientWidth-22)/cols/ch));v.style.setProperty("--fs",f.toFixed(2)+"px")}
-addEventListener("resize",fit);
+function fit(){const v=$("view"),p=el("span",0,"0".repeat(50));p.style.cssText="font-size:100px;position:absolute;visibility:hidden";$("screen").append(p);const ch=p.getBoundingClientRect().width/50/100;p.remove();const f=Math.max(11,Math.min(16,(v.clientWidth-22)/cols/ch));v.style.setProperty("--fs",f.toFixed(2)+"px")}
+addEventListener("resize",()=>{fit();follow()});
+// On a phone the lines are wider than the page. Keep the cursor in sight when it moves.
+function follow(){const v=$("view"),c=v.querySelector("#screen .c");if(!c)return;const a=c.getBoundingClientRect(),b=v.getBoundingClientRect(),x=a.left-b.left+v.scrollLeft;if(x<v.clientWidth-20)v.scrollLeft=0;else if(a.left<b.left+10||a.right>b.right-20)v.scrollLeft=x-v.clientWidth*.7;if(a.bottom>b.top+v.clientHeight-4)v.scrollTop+=a.bottom-b.top-v.clientHeight+14;else if(a.top<b.top)v.scrollTop-=b.top-a.top+14}
 function onScreen(f){const old=cursor[0];if(f.fg!=null){document.documentElement.style.setProperty("--fg",f.fg);document.documentElement.style.setProperty("--tbg",f.bg)}
 app=f.app;alt=f.alt;const n=f.rows;const s=$("screen");if(f.cols!==cols||s.children.length!==n){cols=f.cols;while(s.children.length<n)s.append(el("div","r"));while(s.children.length>n)s.lastChild.remove();rows.length=n;fit()}
-cursor=f.cur;const todo=new Set([old,cursor[0]]);for(const k in f.lines){rows[k]=f.lines[k];todo.add(+k)}for(const i of todo)paint(i)}
+const moved=cursor[0]!==f.cur[0]||cursor[1]!==f.cur[1];cursor=f.cur;const todo=new Set([old,cursor[0]]);for(const k in f.lines){rows[k]=f.lines[k];todo.add(+k)}for(const i of todo)paint(i);if(moved&&$("past").hidden)follow()}
 function onList(v){sessions=v;const box=$("list");box.textContent="";let g=null;for(const s of v){if(s.group!==g){g=s.group;box.append(el("h2",0,g))}const b=el("button","s");b.append(el("b",0,s.name));const t=el("span",s.status==="Needs you"?"wait":"",s.status+(s.memory_mb?" · "+s.memory_mb+" MB":""));b.append(t);b.setAttribute("aria-current",s.session===cur);b.onclick=()=>pick(s.session);box.append(b)}
 const n=v.filter(s=>s.status==="Needs you").length;const me=v.find(s=>s.session===cur);$("title").textContent=me?me.name:"Fruit Terminal";document.title=(n?"("+n+") ":"")+(me?me.name:"Fruit Terminal");$("menu").textContent=n?"Sessions ("+n+")":"Sessions";
 if(v.length&&!me)pick((v.find(s=>s.active)||v[0]).session)}

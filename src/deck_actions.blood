@@ -390,9 +390,14 @@ priv fn ft_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns:
             if !ok { bt_set_toast(mut app, win_id, "Failed to open the browser", now_ns) }
         }
         .NewRemoteKey => {
+            // The next start makes a new key when the file is gone. If it cannot be removed, say so.
+            let gone: bool = try { std.sys.Fs.remove(rm_key_path(app.cfg_store.path))?; true } catch { std.sys.IoError { .. } => false }
+            if !gone {
+                bt_set_toast(mut app, win_id, "Failed to make a new key. The old links still work.", now_ns)
+                return
+            }
             rm_stop(mut app.remote)
             app.remote.key = ""
-            let _ = try { std.sys.Fs.remove(rm_key_path(app.cfg_store.path))?; true } catch { std.sys.IoError { .. } => false }
             bt_set_toast(mut app, win_id, "New key made. Old links stopped working.", now_ns)
         }
         .CopyMcpSetup(kind) => {
