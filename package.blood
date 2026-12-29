@@ -1,7 +1,7 @@
 /// Fruit Terminal: a native GPU terminal for running many coding agents (`fruit.main`).
 Package {
     name: "fruit"
-    version: "0.1.2"
+    version: "0.1.3"
     src: "src"
     entry: "fruit.main"
     toolchain: "0.0.26"
@@ -78,10 +78,10 @@ Package {
             "getdents64",
         ]
         macos: Link {
-            c_sources: ["native/drop_mac.m"]
+            c_sources: ["native/drop_mac.m", "native/shaders_mac.m"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "CoreGraphics"]
+            frameworks: ["AppKit", "CoreGraphics", "Metal"]
         }
         windows: Link {
             c_sources: ["native/drop_win.c"]
