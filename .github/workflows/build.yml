@@ -38,9 +38,12 @@ jobs:
           /tmp/try/*/bin/fruit-terminal --demo --headless-mode deck --screenshot dist/picture-linux-${{ matrix.arch }}.png
       - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.arch }}", path: "dist/*.*", if-no-files-found: error }
-  windows:
+  windows-tests:
+    strategy:
+      fail-fast: false
+      matrix: { half: [window, rest] }
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Blood
@@ -53,7 +56,24 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - shell: pwsh
-        run: blood test (Get-ChildItem src\*_tests.blood | ForEach-Object { "src/$($_.Name)" })
+        run: |
+          $big = '^(chrome|main|transport)'
+          $files = Get-ChildItem src\*_tests.blood | Where-Object { ($_.Name -match $big) -eq ('${{ matrix.half }}' -eq 'window') } | ForEach-Object { "src/$($_.Name)" }
+          blood test $files
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - shell: pwsh
         run: scripts\package-windows.ps1
       - name: The packed app starts and draws
