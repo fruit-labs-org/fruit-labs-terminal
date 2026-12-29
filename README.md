@@ -12,7 +12,7 @@ A fast, free terminal for people who run many coding agents at once. It shows wh
 
 | System | File | Note |
 | --- | --- | --- |
-| Mac, Apple silicon, macOS 15 or newer | `.dmg` | Not notarized by Apple yet. The first time: System Settings, Privacy & Security, Open Anyway. |
+| Mac, macOS 15 or newer | `macos-arm64.dmg` for Apple silicon (M1 and newer), `macos-x86_64.dmg` for Intel | Not notarized by Apple yet. The first time: System Settings, Privacy & Security, Open Anyway. |
 | Windows 11, 64-bit | `.zip` | Not signed yet, so Windows may ask before the first start. |
 | Linux, x86-64 and ARM, Wayland or X11 | `.tar.gz` or `.deb` | Needs a Vulkan driver. |
 
