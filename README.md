@@ -21,6 +21,8 @@ Every file on the [release page](https://github.com/fruit-labs-org/fruit-labs-te
 ## What it does
 
 - **Status for every session.** A turning wheel means working, green means done, orange means it needs you. You can get a notification, too.
+- **Quit without stopping your agents** (Mac and Linux). Sessions keep running and come back when you open the app again. Closing a session still ends it. They do not survive a restart of the computer.
+- **Drag sessions** in the sidebar to reorder them or move them to another group.
 - **Groups, tabs and splits.** One group per project, several tabs per session, search across all of them. The sidebar folds away.
 - **Mission Control.** All sessions on one screen, live.
 - **One button for each agent.** Claude Code, Codex, OpenCode, Gemini CLI, Cursor Agent, Copilot CLI, Aider and Amp are found when installed. Add, change or remove buttons as you like.
@@ -66,7 +68,7 @@ Any other tool that speaks MCP can start the same program with `mcp`. In Setting
 
 ## Privacy and safety
 
-- No account and no tracking.
+- No account and no tracking. Once a day the app asks GitHub whether a newer version is out; `check_updates = false` in the settings file turns that off.
 - **Remote access is not encrypted** (plain HTTP) and gives full control of your terminal to anyone with its private key. Use it only on a network you trust. You can make a new key at any time.
 - Found a security problem? Please use [private reporting](https://github.com/fruit-labs-org/fruit-labs-terminal/security/advisories/new), not an issue.
 

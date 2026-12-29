@@ -1,0 +1,180 @@
+/// Sessions that outlive the app, and the notice that a newer version is out.
+namespace fruit
+
+priv const FT_RELEASES: str = "https://api.github.com/repos/fruit-labs-org/fruit-labs-terminal/releases/latest"
+priv const FT_DOWNLOAD: str = "https://github.com/fruit-labs-org/fruit-labs-terminal/releases/latest"
+priv const FT_CHECK_NS: u64 = 86_400_000_000_000u64
+priv const FT_PAST_ROWS: u64 = 2_000u64
+
+priv fn ft_z(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out.push(0u8)
+    out
+}
+
+priv fn ft_number(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..std.num.min(s.len(), 19u64) {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10u64 + (b - 48u8).to_u64()
+    }
+    n
+}
+
+/// The keeper and attach programs, run from the app's own binary. Returns the exit code.
+priv fn ft_helper(words: [str]) -> u8 needs { FtMacSys } {
+    if words.len() < 2u64 { return 2u8 }
+    let dir = ft_z(words[1])
+    let code = if words[0] == "keeper" { FtMacSys.keeper_run(dir.view_of()) }
+        else if words.len() > 2u64 { FtMacSys.attach_run(dir.view_of(), ft_number(words[2])) }
+        else { 2i32 }
+    if code == 0i32 { 0u8 } else { 1u8 }
+}
+
+priv fn ft_keep_begin(mut app: BtApp) needs { FtMacSys } {
+    let dir = ss_dir_of(app.cfg_store.path)
+    if std.os.target() is .Windows || !app.cfg.restore_session || dir.is_empty() { return }
+    app.deck.keeping = FtMacSys.keep_start(ft_z(dir).view_of()) != 0u32
+}
+
+/// The command for a new terminal that shows a held session, and that session's shell.
+priv fn ft_attach_command(app: BtApp, id: u64) -> Option<(str, i32)> needs { FtMacSys } {
+    if !app.deck.keeping || id == 0u64 { return .None }
+    let pid = FtMacSys.keep_pid(id)
+    if pid <= 0i32 { return .None }
+    let out = Vec.filled<u8>(8_192u64, 0u8)
+    let n = FtMacSys.keep_command(ft_z(ss_dir_of(app.cfg_store.path)).view_of(), id, mut out, 8_192u64)
+    if n == 0u64 { return .None }
+    let text: str = std.text.from_utf8_lossy(out.view_of()[0u64..n])
+    .Some((move text, pid))
+}
+
+/// Gives the keeper its copy of every new terminal. Returns whether there was one.
+priv fn ft_keep_new(mut app: BtApp, at_quit: bool) -> bool needs { FtMacSys } {
+    if !app.deck.keeping { return false }
+    let gave = false
+    for w in 0..app.wins.len() {
+        if app.wins[w].model.is_quick { continue }
+        for i in 0..app.wins[w].model.panes.len() {
+            let p = app.wins[w].model.panes[i].ft
+            if p.pty_fd < 0i32 || !app.wins[w].model.panes[i].running { continue }
+            // The shell is found within a second. Quitting does not wait for that.
+            if p.shell_pid == 0i32 && !at_quit { continue }
+            FtMacSys.keep_give(p.hold, p.pty_fd, std.num.max(p.shell_pid, 1i32))
+            app.wins[w].model.panes[i].ft.pty_fd = -1i32
+            gave = true
+        }
+    }
+    gave
+}
+
+/// A session closed on purpose ends, as before.
+priv fn ft_keep_forget(app: BtApp, hold: u64) needs { FtMacSys } {
+    if app.deck.keeping && hold != 0u64 && !app.quitting { FtMacSys.keep_drop(hold) }
+}
+
+/// What a terminal shows, as text to print into a new one.
+priv fn ft_screen_text(term: vt.Terminal) -> str {
+    let rows: Vec<str> = Vec.new<str>()
+    let past = term.scrollback_len()
+    for i in (if past > FT_PAST_ROWS { past - FT_PAST_ROWS } else { 0u64 })..past { rows.push(term.scrollback_row_text(i).trim_end().clone()) }
+    let alt = term.is_alt_screen()
+    let enter: u64 = rows.len()
+    for r in 0..term.size().rows { rows.push(term.row_text(r).trim_end().clone()) }
+    while rows.len() > 0u64 && rows[rows.len() - 1u64].is_empty() { let _ = rows.try_remove(rows.len() - 1u64) }
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..rows.len() {
+        if i > 0u64 { ft_add(mut out, "\r\n") }
+        if alt && i == enter { ft_add(mut out, "\u{1B}[?1049h\u{1B}[H") }
+        ft_add(mut out, rows[i])
+    }
+    let modes = term.modes()
+    if modes.bracketed_paste { ft_add(mut out, "\u{1B}[?2004h") }
+    if modes.app_cursor { ft_add(mut out, "\u{1B}[?1h") }
+    let keys = term.kitty_flags().bits()
+    if keys != 0u8 { ft_add(mut out, "\u{1B}[>${keys}u") }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ft_add(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+/// Quitting with sessions kept: save where everything is, hand over, and leave without closing anything.
+priv fn ft_keep_quit(mut app: BtApp) needs { FtMacSys, ui.WindowHost, std.sys.Fs } {
+    if !app.deck.keeping || !app.quitting || !app.cfg.restore_session || app.wins.len() == 0u64 { return }
+    let _ = ft_keep_new(mut app, true)
+    ft_save_session(mut app)
+    for w in 0..app.wins.len() {
+        for i in 0..app.wins[w].model.panes.len() {
+            let hold = app.wins[w].model.panes[i].ft.hold
+            if hold == 0u64 || !app.wins[w].model.panes[i].running { continue }
+            let text = ft_z(ft_screen_text(app.wins[w].model.panes[i].state.term))
+            FtMacSys.keep_note(hold, text.view_of(), text.len() - 1u64)
+        }
+    }
+    FtMacSys.leave()
+}
+
+/// The version in GitHub's answer, without its "v".
+priv fn ft_tag(json: str) -> str {
+    let at: u64 = try { json.find("\"tag_name\"")? } catch { std.NotFound { .. } => json.len() }
+    if at >= json.len() { return "" }
+    let i = at + 10u64
+    while i < json.len() && (json.byte(i) == 58u8 || json.byte(i) == 32u8) { i += 1u64 }
+    if i >= json.len() || json.byte(i) != 34u8 { return "" }
+    i += 1u64
+    if i < json.len() && json.byte(i) == 118u8 { i += 1u64 }
+    let out: Vec<u8> = Vec.new<u8>()
+    while i < json.len() && out.len() < 16u64 {
+        let b = json.byte(i)
+        if b == 34u8 { return std.text.from_utf8_lossy(out.view_of()) }
+        if !(b == 46u8 || (b >= 48u8 && b <= 57u8)) { return "" }
+        out.push(b)
+        i += 1u64
+    }
+    ""
+}
+
+/// Whether version `a` is later than `b`, number by number.
+priv fn ft_newer(a: str, b: str) -> bool {
+    let x = 0u64
+    let y = 0u64
+    while x < a.len() || y < b.len() {
+        let m: u64 = 0u64
+        let n: u64 = 0u64
+        while x < a.len() && a.byte(x) != 46u8 { m = std.num.min(m * 10u64 + (a.byte(x) - 48u8).to_u64(), 1_000_000u64); x += 1u64 }
+        while y < b.len() && b.byte(y) != 46u8 { n = std.num.min(n * 10u64 + (b.byte(y) - 48u8).to_u64(), 1_000_000u64); y += 1u64 }
+        if m != n { return m > n }
+        x += 1u64
+        y += 1u64
+    }
+    false
+}
+
+/// Asks GitHub once a day, and reads the answer half a minute later.
+priv fn ft_check_update(mut app: BtApp, now_ns: u64) needs { FtMacSys, std.sys.Fs } {
+    if app.is_headless || app.is_demo || !app.cfg.check_updates { return }
+    let dir = ss_dir_of(app.cfg_store.path)
+    if dir.is_empty() { return }
+    let file = "${dir}/latest.json"
+    if app.deck.fetch_ns == 0u64 || now_ns.saturating_sub(app.deck.fetch_ns) >= FT_CHECK_NS {
+        app.deck.fetch_ns = now_ns
+        app.deck.read_ns = now_ns + 30_000_000_000u64
+        FtMacSys.fetch(ft_z(FT_RELEASES).view_of(), ft_z(file).view_of())
+    }
+    if app.deck.read_ns == 0u64 || now_ns < app.deck.read_ns { return }
+    app.deck.read_ns = 0u64
+    if cio_read_text_bounded(file, "") is .Ok(text) {
+        let tag = ft_tag(text)
+        if ft_newer(tag, VERSION_TRIPLE) {
+            app.deck.update = tag.clone()
+            for w in 0..app.wins.len() {
+                app.wins[w].model.update = tag.clone()
+                app.wins[w].model.dirty = true
+            }
+        }
+    }
+}

@@ -173,6 +173,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         sidebar: cfg.sidebar,
         sidebar_width: cfg.sidebar_width,
         show_usage: cfg.show_usage,
+        check_updates: cfg.check_updates,
         agent_notify: cfg.agent_notify,
         restore_session: cfg.restore_session,
         resume_agents: cfg.resume_agents,

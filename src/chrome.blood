@@ -256,6 +256,10 @@ priv enum BtMsg {
     ToggleResume,
     SetAccent(u64),
     ToggleGroup(u64),
+    /// A session row is being dragged: its first tab, the pointer's height, and where the row was.
+    DragSession(u64, f32, f32),
+    DragDone(u64),
+    OpenUpdate,
     NewInGroup(u64),
     NewGroup,
     CycleGroupColor(u64),
@@ -334,6 +338,9 @@ priv struct BtWinModel {
     pinned: Option<u64> = .None,
     /// The same for Mission Control.
     pinned_card: Option<u64> = .None,
+    drag: Option<FtDrag> = .None,
+    /// A newer version that is out, or empty.
+    update: str = "",
     /// The whole text of the open field is selected.
     field_all: bool = false,
     /// The shortcuts are listed with their pencils and crosses.

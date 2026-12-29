@@ -35,6 +35,16 @@ priv struct SmTimebase { numer: u32, denom: u32 }
 /// The system calls behind every query here. macOS asks `libproc`, `sysctl` and CoreGraphics, Linux
 /// reads `/proc`, and Windows asks kernel32, ntdll and user32.
 priv extern service FtMacSys {
+    priv fn keep_start(@ptr dir: [u8]) -> u32 = "ft_keep_start";
+    priv fn keep_give(id: u64, fd: i32, shell: i32) = "ft_keep_give";
+    priv fn keep_drop(id: u64) = "ft_keep_drop";
+    priv fn keep_note(id: u64, @ptr data: [u8], len: u64) = "ft_keep_note";
+    priv fn keep_pid(id: u64) -> i32 = "ft_keep_pid";
+    priv fn keep_command(@ptr dir: [u8], id: u64, @ptr mut out: [u8], cap: u64) -> u64 = "ft_keep_command";
+    priv fn leave() = "ft_leave";
+    priv fn keeper_run(@ptr dir: [u8]) -> i32 = "ft_keeper_run";
+    priv fn attach_run(@ptr dir: [u8], id: u64) -> i32 = "ft_attach_run";
+    priv fn fetch(@ptr url: [u8], @ptr file: [u8]) = "ft_fetch";
     @target(os: "macos")
     priv fn objc_class(@ptr name: [u8]) -> u64 = "objc_getClass";
     @target(os: "macos")

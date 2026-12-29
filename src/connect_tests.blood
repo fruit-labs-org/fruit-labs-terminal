@@ -129,3 +129,84 @@ test "the group title above the list follows the sessions you scroll to" {
     }
     assert ft_pinned_group(m, scene) is .None
 }
+
+test "a session row can be dragged and the list matches its arithmetic" {
+    let m = cht_model()
+    m.show_side = true
+    m.cfg.sidebar_width = 236.0
+    let shop = ft_add_group(mut m, "Shop")
+    for i in 1u64..4u64 {
+        let .Some(p) = ly_new_tab(mut m.ws) else { assert false; return }
+        m.panes.push(cht_pane(p))
+        m.ws.tabs[i].session = i + 100u64
+        if i >= 2u64 { m.ws.tabs[i].group = shop }
+    }
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    let list = ui.key("bt_root").child("bt_main").child("ft_body").child("ft_side").child("in").child("list")
+    let spots = ft_spots(m.ws, m.groups.view_of())
+    let raws: [u64; 4] = [ly_tab_raw(m.ws.tabs[0u64].id), ly_tab_raw(m.ws.tabs[1u64].id), ly_tab_raw(m.ws.tabs[2u64].id), ly_tab_raw(m.ws.tabs[3u64].id)]
+    let .Some(first) = scene.rect_of(list.child("s").index(raws[0u64])) else { assert false; return }
+    let top = first.y - spots[0u64].y
+    for i in 0..spots.len() {
+        if spots[i].tab is .Some(ti) {
+            let .Some(r) = scene.rect_of(list.child("s").index(raws[ti])) else { assert false; return }
+            assert std.f32.abs(r.y - top - spots[i].y) < 0.5
+        }
+    }
+    let x = first.x + 20.0
+    let y = first.y + first.h * 0.5
+    for step in 0..3u64 {
+        let kind = if step == 0u64 { ui.engine.EV_DOWN } else if step == 1u64 { ui.engine.EV_MOVE } else { ui.engine.EV_UP }
+        let at = if step == 0u64 { y } else { y + 100.0 }
+        let ev = ui.engine.HostEvent { kind, mods: 0u32, a: bt_pt_to_fx(x), b: bt_pt_to_fx(at), t_ns: 1u64 + step }
+        let .Some(inp) = ui.engine.HostEvent.input(ev, x, at) else { assert false; return }
+        scene.input_with(mut m, inp, bt_draw_window, bt_on_msg)
+        scene.invalidate()
+        let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    }
+    let dragged = false
+    let done = false
+    let clicked = false
+    for i in 0..m.pending_msgs.len() {
+        match m.pending_msgs[i] {
+            .DragSession(raw, _, _) => { dragged = raw == raws[0u64] },
+            .DragDone(raw) => { done = raw == raws[0u64] },
+            .SelectTab(_) => { clicked = true },
+            _ => {},
+        }
+    }
+    assert dragged && done && !clicked
+
+    // The buttons on a row still get their own clicks.
+    m.pending_msgs = Vec.new<BtMsg>()
+    let row = list.child("s").index(raws[2u64])
+    for round in 0..2u64 {
+        let .Some(r) = scene.rect_of(if round == 0u64 { row } else { row.child("x") }) else { assert false; return }
+        let cx = r.x + r.w * 0.5
+        let cy = r.y + r.h * 0.5
+        for step in 0..3u64 {
+            if round == 0u64 && step > 0u64 { break }
+            let kind = if round == 0u64 || step == 0u64 { ui.engine.EV_MOVE } else if step == 1u64 { ui.engine.EV_DOWN } else { ui.engine.EV_UP }
+            let ev = ui.engine.HostEvent { kind, mods: 0u32, a: bt_pt_to_fx(cx), b: bt_pt_to_fx(cy), t_ns: 10u64 + round * 3u64 + step }
+            let .Some(inp) = ui.engine.HostEvent.input(ev, cx, cy) else { assert false; return }
+            scene.input_with(mut m, inp, bt_draw_window, bt_on_msg)
+            scene.invalidate()
+            let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+        }
+    }
+    let closed = false
+    let moved = false
+    for i in 0..m.pending_msgs.len() {
+        match m.pending_msgs[i] {
+            .CloseSession(_) => { closed = true },
+            .DragDone(_) => { moved = true },
+            _ => {},
+        }
+    }
+    assert closed && !moved
+}

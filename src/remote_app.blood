@@ -86,7 +86,7 @@ priv fn rm_refresh_link(mut srv: RmServer) needs { std.sys.Net } {
     srv.link = rm_link(ip, srv.port, srv.key)
 }
 
-priv fn rm_answer(mut app: BtApp, i: u64, req: RmRequest, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn rm_answer(mut app: BtApp, i: u64, req: RmRequest, mux: view BtMux, now_ns: u64) needs { FtMacSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let out: str = ""
     if req.path == "/" {
         out = if req.method == "GET" { rm_reply("200 OK", "text/html; charset=utf-8", RM_PAGE) } else { rm_reply("405 Method Not Allowed", "text/plain", "") }

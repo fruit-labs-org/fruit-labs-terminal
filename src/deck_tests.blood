@@ -194,3 +194,33 @@ test "a drop holds several files or text" {
     assert ft_drop_text(std.bytes.of_str("thello you").view_of(), false) == "hello you"
     assert ft_drop_text(std.bytes.of_str("f").view_of(), false) == ""
 }
+
+test "a dragged session moves within a group and into another" {
+    let (ws, _) = ly_workspace_new()
+    for i in 0..4u64 {
+        if i > 0u64 { let _ = ly_new_tab(mut ws) }
+        ws.tabs[i].session = i + 1u64
+        ws.tabs[i].group = if i < 2u64 { 0u64 } else { 1u64 }
+    }
+    let groups: [FtGroup; 2] = [FtGroup { id: 0u64, name: "A" }, FtGroup { id: 1u64, name: "B" }]
+    let a = ly_tab_raw(ws.tabs[0u64].id)
+    let spots = ft_spots(ws, groups)
+    // Onto the lower half of the next row: they swap.
+    assert ft_drag_to(mut ws, groups, a, spots[1u64].y + FT_ROW_H * 0.75)
+    assert ly_tab_raw(ws.tabs[1u64].id) == a && ws.tabs[1u64].group == 0u64
+    // Staying over itself changes nothing.
+    assert !ft_drag_to(mut ws, groups, a, spots[1u64].y + 4.0)
+    // Far below: the end of the last group.
+    assert ft_drag_to(mut ws, groups, a, 2000.0)
+    assert ly_tab_raw(ws.tabs[3u64].id) == a && ws.tabs[3u64].group == 1u64
+    // And back to the very top.
+    assert ft_drag_to(mut ws, groups, a, 0.0)
+    assert ly_tab_raw(ws.tabs[0u64].id) == a && ws.tabs[0u64].group == 0u64
+}
+
+test "a newer version is told from the same or an older one" {
+    assert ft_tag("{\"url\":\"x\",\"tag_name\": \"v0.1.10\",\"name\":\"y\"}") == "0.1.10"
+    assert ft_tag("{\"tag_name\":\"v1<script>\"}") == "" && ft_tag("rate limited") == ""
+    assert ft_newer("0.1.10", "0.1.9") && ft_newer("0.2", "0.1.9") && ft_newer("1.0.0", "0.9.9")
+    assert !ft_newer("0.1.4", "0.1.4") && !ft_newer("0.1.3", "0.1.4") && !ft_newer("", "0.1.4")
+}

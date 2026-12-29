@@ -136,6 +136,12 @@ priv struct FtPane {
     /// Output count at the last look, and for how many looks it has not changed.
     still_at: u64 = 0u64,
     still: u64 = 0u64,
+    /// The keeper's name for this terminal, or 0.
+    hold: u64 = 0u64,
+    /// The terminal until the keeper has its copy, then -1.
+    pty_fd: i32 = -1i32,
+    /// Came back from the keeper, so what runs in it never stopped.
+    attached: bool = false,
 }
 
 /// Records output. Echo right after typing, focusing or resizing is not agent work.
@@ -280,6 +286,107 @@ priv fn ft_nth_session(ws: LyWorkspace, nth: u64) -> Option<u64> {
 /// Moves the session in `from..end` in front of the tab at `to`.
 priv fn ft_move_block(mut ws: LyWorkspace, from: u64, end: u64, to: u64) {
     for k in from..end { let _ = ly_move_tab(mut ws, k, to + (k - from)) }
+}
+
+/// A session being dragged in the sidebar.
+@derive(Copy)
+priv struct FtDrag {
+    /// Its first tab.
+    raw: u64,
+    /// Where the list starts on screen, scroll included.
+    list_top: f32,
+}
+
+/// Where a session row or a group title sits in the sidebar list, from the top of the list.
+@derive(Copy)
+priv struct FtSpot {
+    group: u64,
+    /// The session's first tab, or none for a group title.
+    tab: Option<u64>,
+    y: f32,
+    h: f32,
+}
+
+/// The list as `ft_draw_sidebar` lays it out. The first group's title is pinned above the list.
+priv fn ft_spots(ws: LyWorkspace, groups: [FtGroup]) -> Vec<FtSpot> {
+    let out: Vec<FtSpot> = Vec.new<FtSpot>()
+    let y: f32 = 0.0
+    for gi in 0..groups.len() {
+        if gi > 0u64 {
+            y += FT_GAP_H + FT_LIST_GAP
+            out.push(FtSpot { group: gi, tab: .None, y, h: FT_GROUP_H })
+            y += FT_GROUP_H + FT_LIST_GAP
+        }
+        if groups[gi].collapsed { continue }
+        for ti in 0..ws.tabs.len() {
+            if ws.tabs[ti].group != groups[gi].id || !ft_leads(ws, ti) { continue }
+            out.push(FtSpot { group: gi, tab: .Some(ti), y, h: FT_ROW_H })
+            y += FT_ROW_H + FT_LIST_GAP
+        }
+    }
+    out
+}
+
+/// Puts the session starting at `from` into a group, in front of the session starting at `before`,
+/// or at the group's end.
+priv fn ft_place_session(mut ws: LyWorkspace, groups: [FtGroup], from: u64, gi: u64, before: Option<u64>) -> bool {
+    let (start, end) = ft_span(ws, from)
+    let len = end - start
+    let to = match before {
+        .Some(b) => b,
+        .None => {
+            let at: u64 = 0u64
+            while at < ws.tabs.len() && ft_group_rank(groups, ws.tabs[at].group) <= gi { at += 1u64 }
+            at
+        }
+    }
+    let stays = to >= start && to <= end
+    if stays && ws.tabs[start].group == groups[gi].id { return false }
+    for i in start..end { ws.tabs[i].group = groups[gi].id }
+    if to > end {
+        for _ in 0..len { let _ = ly_move_tab(mut ws, start, to - 1u64) }
+    } else if to < start {
+        for i in 0..len { let _ = ly_move_tab(mut ws, start + i, to + i) }
+    }
+    true
+}
+
+/// Moves the dragged session to where the pointer is, `y` points below the top of the list.
+priv fn ft_drag_to(mut ws: LyWorkspace, groups: [FtGroup], raw: u64, y: f32) -> bool {
+    let .Some(from) = ft_lead_of(ws, raw) else { return false }
+    let spots = ft_spots(ws, groups)
+    for i in 0..spots.len() {
+        let s = spots[i]
+        if y >= s.y + s.h + FT_LIST_GAP { continue }
+        match s.tab {
+            // A title takes the session in at the top of its group.
+            .None => {
+                let first: Option<u64> = if i + 1u64 < spots.len() && spots[i + 1u64].group == s.group { spots[i + 1u64].tab } else { .None }
+                if first == .Some(from) { return false }
+                return ft_place_session(mut ws, groups, from, s.group, first)
+            }
+            .Some(ti) => {
+                if ti == from { return false }
+                // The upper half goes in front of that session, the lower half behind it.
+                let (_, end) = ft_span(ws, ti)
+                let after = y >= s.y + s.h * 0.5
+                let before: Option<u64> = if !after { .Some(ti) }
+                    else if end < ws.tabs.len() && ws.tabs[end].group == ws.tabs[ti].group { .Some(end) }
+                    else { .None }
+                return ft_place_session(mut ws, groups, from, s.group, before)
+            }
+        }
+    }
+    // Below everything: the end of the last group.
+    if groups.len() == 0u64 { return false }
+    ft_place_session(mut ws, groups, from, groups.len() - 1u64, .None)
+}
+
+priv fn ft_lead_of(ws: LyWorkspace, raw: u64) -> Option<u64> {
+    for i in 0..ws.tabs.len() {
+        if ly_tab_raw(ws.tabs[i].id) == raw && ft_leads(ws, i) { return .Some(i) }
+    }
+    .None
 }
 
 /// Moves the active tab one place inside its session. At the session's edge the whole session moves,

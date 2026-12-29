@@ -34,6 +34,14 @@ priv struct FtDeck {
     /// A window to fill the screen with, and whether the top bar was double-clicked.
     expand: Option<(u64, bool)> = .None,
     job_check_ns: u64 = 0u64,
+    /// Sessions outlive the app.
+    keeping: bool = false,
+    /// The held session the next new terminal shows.
+    attach: u64 = 0u64,
+    /// A newer version that is out, or empty.
+    update: str = "",
+    fetch_ns: u64 = 0u64,
+    read_ns: u64 = 0u64,
 }
 
 priv fn ft_pane_seen(m: BtWinModel, pane: PaneId) -> bool {
@@ -331,6 +339,7 @@ priv fn ft_capture_model(m: BtWinModel, place: Option<(f32, f32)>) -> SsWindow {
                     let leaf = SsNode {}
                     if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
                         leaf.cwd = m.panes[pi].cwd.clone()
+                        leaf.hold = m.panes[pi].ft.hold
                         if m.panes[pi].ft.agent is .Some(a) { leaf.agent = FT_AGENTS[a % FT_AGENTS.len()].key.clone() }
                     }
                     tab.nodes.push(move leaf)

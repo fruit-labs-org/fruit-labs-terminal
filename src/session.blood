@@ -13,6 +13,8 @@ priv struct SsNode {
     second: u64 = 0u64,
     cwd: str = "",
     agent: str = "",
+    /// The keeper's name for this terminal.
+    hold: u64 = 0u64,
 }
 
 @derive(std.Json, Eq, Show)

@@ -92,6 +92,13 @@ static BOOL ft_perform(NSView *self, SEL cmd, id<NSDraggingInfo> info) {
     return taken;
 }
 
+// The Caps Lock badge by the cursor belongs to the text input system, which the UI library never tells
+// about modifier keys. Without this the badge can stay after Caps Lock is off.
+static void ft_flags(NSView *self, SEL cmd, NSEvent *event) {
+    (void)cmd;
+    [self.inputContext handleEvent:event];
+}
+
 static NSView *ft_find_view(NSView *in, Class kind) {
     if ([in isKindOfClass:kind]) return in;
     for (NSView *sub in in.subviews) {
@@ -111,6 +118,7 @@ uint32_t ft_drop_enable(uint64_t host) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             NSString *drag = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)], *yes = [NSString stringWithFormat:@"%s@:@", @encode(BOOL)];
+            class_addMethod(kind, @selector(flagsChanged:), (IMP)ft_flags, "v@:@");
             class_addMethod(kind, @selector(draggingEntered:), (IMP)ft_entered, drag.UTF8String);
             class_addMethod(kind, @selector(draggingUpdated:), (IMP)ft_entered, drag.UTF8String);
             class_addMethod(kind, @selector(prepareForDragOperation:), (IMP)ft_prepare, yes.UTF8String);

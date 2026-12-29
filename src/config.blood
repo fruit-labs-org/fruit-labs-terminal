@@ -53,6 +53,7 @@ priv struct BtConfig {
     priv sidebar: bool = true,
     priv sidebar_width: f32 = 236.0,
     priv show_usage: bool = true,
+    priv check_updates: bool = true,
     priv agent_notify: bool = true,
     priv restore_session: bool = true,
     priv resume_agents: bool = false,
@@ -296,6 +297,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "show_usage" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.show_usage = v
+        },
+        "check_updates" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.check_updates = v
         },
         "agent_notify" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.agent_notify = v
@@ -982,6 +986,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar,
         sidebar_width,
         show_usage,
+        check_updates,
         agent_notify,
         restore_session,
         resume_agents,
@@ -1020,6 +1025,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         sidebar: d_sidebar,
         sidebar_width: d_sidebar_width,
         show_usage: d_show_usage,
+        check_updates: d_check_updates,
         agent_notify: d_agent_notify,
         restore_session: d_restore_session,
         resume_agents: d_resume_agents,
@@ -1120,6 +1126,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || sidebar != d_sidebar {
         cfg_push_kv_bool(mut out, "sidebar", sidebar)
+    }
+    if include_defaults || check_updates != d_check_updates {
+        cfg_push_kv_bool(mut out, "check_updates", check_updates)
     }
     if include_defaults || show_usage != d_show_usage {
         cfg_push_kv_bool(mut out, "show_usage", show_usage)
