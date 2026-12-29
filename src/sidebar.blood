@@ -489,15 +489,13 @@ priv fn ft_draw_rename(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, tar
         .Group(_) => "Rename group",
         .Web(false) => "Read a web page",
         .Web(true) => "Inspect a web page",
-        .Browse => "Web address or search",
-        .File => "Open a file",
         .Server => "Server: user@host or user@host:port",
         .Find => "Search sessions",
         .EditShortcut(_) => "Edit shortcut: Name = command",
         .Shortcut => "New shortcut: Name = command",
         .Automation => "Name = command, or Name = every 30m: command",
     }
-    let action: str = if target is .Web(_) | .Browse | .File { "Open" } else if target is .Server { "Connect" } else if target is .Automation | .Shortcut | .EditShortcut(_) { "Save" } else { "Rename" }
+    let action: str = if target is .Web(_) { "Open" } else if target is .Server { "Connect" } else if target is .Automation | .Shortcut | .EditShortcut(_) { "Save" } else { "Rename" }
     v.stack("ft_ren", ch_scrim_box(mut v, pal, FillStep { dark: 0.60, light: 0.26 })) { mut v =>
         ch_backdrop(mut v, .CloseOverlay)
         v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>

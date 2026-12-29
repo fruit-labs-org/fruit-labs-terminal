@@ -1,6 +1,18 @@
 /// `fruit-terminal ssh` and `fruit-terminal run`: saved servers and saved commands (`namespace fruit`).
 namespace fruit
 
+/// Text made safe to print or type: no control characters.
+priv fn ft_plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let b = s.byte(i); out.push_byte(if b < 32u8 || b == 127u8 { ' ' } else { b }) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ft_fail(why: str) -> u8 needs { BtConsoleHost, std.sys.Stdio } {
+    bt_write_fatal_stderr("fruit-terminal: ${why}\n")
+    1u8
+}
+
 /// Runs a shell command in our own process group, so it owns the terminal (passwords, Ctrl+C).
 priv extern service CnExecSys {
     @target(os: "linux", os: "macos")
@@ -92,7 +104,7 @@ priv fn cn_exec(command: str) -> u8 needs { CnExecSys, BtConsoleHost, std.sys.St
         let status = CnExecSys.system(sm_c_path(command).view_of())
         if status >= 0i32 { return if (status & 127i32) == 0i32 { ((status >> 8i32) & 255i32).to_u8() } else { (128i32 + (status & 127i32)).to_u8() } }
     }
-    br_fail("the command could not be started")
+    ft_fail("the command could not be started")
 }
 
 /// `fruit-terminal ssh [name or user@host[:port]] [--no-key]`.
@@ -106,12 +118,12 @@ priv fn cn_ssh_main(words: [str]) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHo
     let (cfg, store) = cn_load()
     if what.is_empty() {
         let out = ""
-        for i in 0..cfg.servers.len() { out.push("${br_plain(cfg.servers[i].chord)}  ${br_plain(cfg.servers[i].action)}\n") }
+        for i in 0..cfg.servers.len() { out.push("${ft_plain(cfg.servers[i].chord)}  ${ft_plain(cfg.servers[i].action)}\n") }
         if out.is_empty() { out = "No saved servers yet. Connect with: fruit-terminal ssh user@host\n" }
         return if dm_write_stdout(out) { 0u8 } else { 1u8 }
     }
     for i in 0..cfg.servers.len() { if cfg.servers[i].chord == what { what = cfg.servers[i].action.clone(); break } }
-    let .Some(server) = cn_server(what) else { return br_fail("write the server as user@host or user@host:port") }
+    let .Some(server) = cn_server(what) else { return ft_fail("write the server as user@host or user@host:port") }
     let address = cn_address(server)
     if remember {
         for i in 0..cfg.servers.len() { if cfg.servers[i].action == address { return 0u8 } }
@@ -119,10 +131,10 @@ priv fn cn_ssh_main(words: [str]) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHo
         let _ = cio_save_field(mut store, cfg, "servers.${toml.format_toml_string(address)}", address, true)
         return 0u8
     }
-    if std.os.target() is .Windows { return br_fail("on Windows, connect with: ssh ${server.target}${if server.port.is_empty() { "" } else { " -p ${server.port}" }}") }
+    if std.os.target() is .Windows { return ft_fail("on Windows, connect with: ssh ${server.target}${if server.port.is_empty() { "" } else { " -p ${server.port}" }}") }
     let dir = "${ss_dir_of(cio_default_config_path().unwrap_or(""))}/ssh"
     let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
-    if !made { return br_fail("the key folder could not be made") }
+    if !made { return ft_fail("the key folder could not be made") }
     sm_make_private(dir, 0o700)
     let own = sm_args(std.os.current_pid().to_i32())
     let me: str = if own.len() > 0u64 { own[0].clone() } else { "fruit-terminal" }
@@ -188,7 +200,7 @@ priv fn au_due(plan: AuPlan, last: i64, now: i64) -> bool {
 priv fn au_typed(text: str) -> Option<(str, str)> {
     let cut = wb_find(text, "=")?
     let name: str = ch_sanitize_title(text[0u64..cut].trim())
-    let cmd: str = br_plain(text[cut + 1u64..text.len()]).trim().clone()
+    let cmd: str = ft_plain(text[cut + 1u64..text.len()]).trim().clone()
     if name.is_empty() || cmd.is_empty() { .None } else { .Some((name, cmd)) }
 }
 
@@ -197,7 +209,7 @@ priv fn cn_run_main(words: [str]) -> u8 needs { CnExecSys, BtConsoleHost, std.sy
     let (cfg, _) = cn_load()
     if words.len() < 2u64 {
         let out = ""
-        for i in 0..cfg.automations.len() { out.push("${br_plain(cfg.automations[i].chord)}  ${br_plain(cfg.automations[i].action)}\n") }
+        for i in 0..cfg.automations.len() { out.push("${ft_plain(cfg.automations[i].chord)}  ${ft_plain(cfg.automations[i].action)}\n") }
         if out.is_empty() { out = "No automations yet. Add one with New Automation in the command menu.\n" }
         return if dm_write_stdout(out) { 0u8 } else { 1u8 }
     }
@@ -206,9 +218,9 @@ priv fn cn_run_main(words: [str]) -> u8 needs { CnExecSys, BtConsoleHost, std.sy
     for i in 0..cfg.automations.len() {
         if cfg.automations[i].chord.eq_ignore_ascii_case(name) {
             let (_, cmd) = au_parse(cfg.automations[i].action)
-            if std.os.target() is .Windows { return br_fail("run it from the command menu on Windows") }
+            if std.os.target() is .Windows { return ft_fail("run it from the command menu on Windows") }
             return cn_exec(cmd)
         }
     }
-    br_fail("there is no automation called ${br_plain(name)}")
+    ft_fail("there is no automation called ${ft_plain(name)}")
 }

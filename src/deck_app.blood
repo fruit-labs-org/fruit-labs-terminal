@@ -27,9 +27,6 @@ priv struct FtDeck {
     away: bool = false,
     exe: str = "fruit-terminal",
     /// Shows that a request to open a file came from this account.
-    open_key: str = "",
-    /// Files that `open` asked a tab for, with their window.
-    asked: Vec<(u64, str)> = [],
     agents: Vec<u64> = [],
     /// What each planned command did last, for this run of the app.
     jobs: Vec<AuJob> = [],
@@ -134,7 +131,7 @@ priv fn ft_sample_pane(mut p: FtPane, table: SmTable, alive: bool, seen: bool, n
                 p.fg_name = if args.len() > 0u64 { ft_base_name(args[0]) } else { "" }
                 // Our own tools go by what they do.
                 if args.len() > 1u64 && p.fg_name.starts_with("fruit-") {
-                    p.fg_name = match args[1] { "browse" => "Browser", "open" => "File", "ssh" => "SSH", "read" | "dom" => "Web page", _ => p.fg_name.clone() }
+                    p.fg_name = match args[1] { "ssh" => "SSH", "read" | "dom" => "Web page", _ => p.fg_name.clone() }
                 }
             }
             if changed && fg != p.shell_pid { p.fg_since_ns = now_ns }

@@ -8,8 +8,6 @@ Fruit Terminal is MIT licensed (LICENSE). It contains or comes with:
 - **Microsoft Visual C++ runtime** (`vcruntime140.dll`, Windows package), redistributed under Microsoft's Visual Studio terms.
 - The website uses **DM Sans** and **JetBrains Mono**, SIL Open Font License 1.1.
 
-The browser pane on a Mac downloads Google's **Chrome for Testing** from Google when you agree to it. It is not part of this project.
-
 The notices of Blood itself follow.
 
 ---

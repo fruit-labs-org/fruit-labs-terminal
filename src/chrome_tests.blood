@@ -850,11 +850,10 @@ test "command palette button shows once in a wide bar and hides below the compac
         assert count_buttons(scene, "New Tab") == 1
         assert count_buttons(scene, "Command Palette") == (if wide { 1u64 } else { 0u64 })
         for name in ["Split Right", "Split Down", "Expand Window"] { assert count_buttons(scene, name) == (if full { 1u64 } else { 0u64 }) }
-        assert count_buttons(scene, "Open Browser") == (if wide { 1u64 } else { 0u64 })
         assert count_buttons(scene, "Open Settings") == (if wide { 1u64 } else { 0u64 })
 
         let .Some(actions) = scene.rect_of(actions_id) else { assert false; return }
-        assert actions.w == (if full { 224.0 } else if wide { 128.0 } else { 32.0 })
+        assert actions.w == (if full { 192.0 } else if wide { 96.0 } else { 32.0 })
         assert actions.x + actions.w == m.win_w - CH_BAR_PAD_PT
         let button = scene.rect_of(actions_id.child("command_palette"))
         if !wide {

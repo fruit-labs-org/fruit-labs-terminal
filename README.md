@@ -24,8 +24,6 @@ Every file on the [release page](https://github.com/fruit-labs-org/fruit-labs-te
 - **Groups, tabs and splits.** One group per project, several tabs per session, search across all of them. The sidebar folds away.
 - **Mission Control.** All sessions on one screen, live.
 - **One button for each agent.** Claude Code, Codex, OpenCode, Gemini CLI, Cursor Agent, Copilot CLI, Aider and Amp are found when installed. Add, change or remove buttons as you like.
-- **Files in tabs.** `fruit-terminal open photo.jpg` also opens PDFs, music, video and text. Word files open on a Mac.
-- **A browser pane** (Mac and Linux) with cookies, sign-ins and a private mode: `fruit-terminal browse localhost:3000`.
 - **SSH that remembers.** `fruit-terminal ssh you@server` saves the server. On Mac and Linux it also sets up a key.
 - **Automations.** Saved commands that run when you ask, at start, every few minutes or once a day.
 - **Remote access.** Open the whole terminal in the browser of a phone or another computer. Off until you turn it on.
@@ -70,7 +68,6 @@ Any other tool that speaks MCP can start the same program with `mcp`. In Setting
 
 - No account and no tracking.
 - **Remote access is not encrypted** (plain HTTP) and gives full control of your terminal to anyone with its private key. Use it only on a network you trust. You can make a new key at any time.
-- On a Mac the browser pane does not use your own Chrome. The first time, it asks to download Google's Chrome for Testing (about 200 MB, checked against a fixed fingerprint) into its own folder. On Linux it uses the Chromium or Chrome from your package manager. It is not ready on Windows.
 - Found a security problem? Please use [private reporting](https://github.com/fruit-labs-org/fruit-labs-terminal/security/advisories/new), not an issue.
 
 ## Build it yourself

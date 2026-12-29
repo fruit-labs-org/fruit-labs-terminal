@@ -1,8 +1,7 @@
 /// Web page reader and DOM inspector (`namespace fruit`).
 ///
 /// `fruit-terminal read <url>` prints the main text of a page. `fruit-terminal dom <url> [selector]`
-/// prints its element tree. Both parse the HTML the server sends and run no scripts, unless
-/// `--live` loads the page in the browser engine first.
+/// prints its element tree. Both parse the HTML the server sends and run no scripts.
 namespace fruit
 
 priv const WB_MAX_BYTES: u64 = 8_388_608u64
@@ -575,21 +574,19 @@ priv fn wb_fetch_text(url: str, inspect: bool, selector: str, allow_private: boo
     }
 }
 
-/// `fruit-terminal read <url> [--live]` and `fruit-terminal dom <url> [selector] [--live]`.
+/// `fruit-terminal read <url>` and `fruit-terminal dom <url> [selector]`.
 priv fn wb_main(words: [str]) -> u8 needs { BtConsoleHost, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup } {
     let inspect = words[0] == "dom"
-    let live: bool = false
-    let args: Vec<str> = Vec.new<str>()
-    for i in 1u64..words.len() { if words[i] == "--live" { live = true } else { args.push(words[i].clone()) } }
+    let args = words[1u64..words.len()]
     if args.len() == 0u64 || args.len() > (if inspect { 2u64 } else { 1u64 }) || args[0].starts_with("-") {
-        bt_write_fatal_stderr(if inspect { "usage: fruit-terminal dom <url> [selector] [--live]\n" } else { "usage: fruit-terminal read <url> [--live]\n" })
+        bt_write_fatal_stderr(if inspect { "usage: fruit-terminal dom <url> [selector]\n" } else { "usage: fruit-terminal read <url>\n" })
         return 2u8
     }
     let .Some(url) = wb_clean_url(args[0]) else {
         bt_write_fatal_stderr("fruit-terminal: that is not a web address\n")
         return 2u8
     }
-    let got = if live { br_live_dom(url) } else { wb_fetch(url, true) }
+    let got = wb_fetch(url, true)
     match got {
         .Err(why) => {
             bt_write_fatal_stderr("fruit-terminal: ${why}\n")

@@ -190,10 +190,6 @@ priv enum FtRename {
     Group(u64),
     /// A web address to read (`false`) or inspect (`true`).
     Web(bool),
-    /// An address for the browser pane.
-    Browse,
-    /// A file to show.
-    File,
     /// A server for SSH.
     Server,
     /// `name = command`.
@@ -212,7 +208,6 @@ priv enum BtMsg {
     NewTab,
     OpenSettings,
     OpenPalette,
-    OpenBrowser,
     SearchSessions,
     NewSession,
     CloseSession(u64),
@@ -1185,7 +1180,7 @@ priv fn bar_metrics(m: BtWinModel) -> BarMetrics {
     let pill_height: f32 = if m.is_quick || right_cap { 28.0 } else { 32.0 }
     let compact = width_known(m) && m.win_w < BAR_COMPACT_WIDTH_PT
     let full = !width_known(m) || m.win_w >= BAR_FULL_WIDTH_PT
-    let buttons: f32 = if compact { 1.0 } else if full { 7.0 } else { 4.0 }
+    let buttons: f32 = if compact { 1.0 } else if full { 6.0 } else { 3.0 }
     let left_padding = if !right_cap && m.top_inset > 0.0 && !m.is_quick {
         TRAFFIC_LIGHT_PADDING_PT
     } else {
@@ -1243,7 +1238,6 @@ priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetri
     }) { mut v =>
         ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, size, 12.5, face, ink)
         if !bar.compact {
-            ch_bar_button(mut v, "browser", pal, "globe", "Open Browser", .OpenBrowser, size, 12.5, face, ink)
             if bar.full {
                 ch_bar_button(mut v, "split_right", pal, "rectangle.split.2x1", "Split Right", .SplitPane(.Horizontal), size, 12.5, face, ink)
                 ch_bar_button(mut v, "split_down", pal, "rectangle.split.1x2", "Split Down", .SplitPane(.Vertical), size, 12.5, face, ink)
@@ -1977,8 +1971,6 @@ priv fn ch_command_symbol(action: BtAction) -> str {
         .OpenBackups => "clock.arrow.circlepath",
         .OpenRemote => "iphone",
         .ReadWeb => "doc.text",
-        .BrowseWeb => "globe",
-        .OpenFile => "folder",
         .ExpandWindow | .ToggleFullScreen => "arrow.up.left.and.arrow.down.right",
         .NewShortcut => "plus",
         .RemoveSaved(_) => "xmark",

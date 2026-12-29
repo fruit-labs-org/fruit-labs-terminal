@@ -30,18 +30,10 @@ priv fn ft_expand_window(mut app: BtApp, win_id: u64, by_title: bool) needs { Ft
     if !sm_expand_window(app.wins[wi].sh.host_handle(), by_title) { app.wins[wi].sh.fullscreen() }
 }
 
-/// A typed path with `~` spelled out.
-priv fn br_home(path: str) -> str needs { std.sys.Env } {
-    let t: str = path.trim().clone()
-    if !t.starts_with("~/") { return t }
-    "${std.sys.Env.var("HOME").unwrap_or("")}${t[1u64..t.len()].clone()}"
-}
-
 /// Opens a session running one of this program's own commands on `what`, quoted for the shell.
 priv fn ft_open_tool(mut app: BtApp, win_id: u64, verb: str, what: str, title: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let clean = br_plain(what)
-    let opened = if verb == "ssh" { ft_open_session(mut app, win_id, .None, "", title, mux, now_ns) } else { ft_open_tab(mut app, win_id, "", title, mux, now_ns) }
-    if opened is .Some(pane) {
+    let clean = ft_plain(what)
+    if ft_open_session(mut app, win_id, .None, "", title, mux, now_ns) is .Some(pane) {
         let quoted: str = if std.os.target() is .Windows { "'${std.text.replace(clean, "'", "''")}'" } else { "'${std.text.replace(clean, "'", "'\\''")}'" }
         let cmd: str = if std.os.target() is .Windows { "cls; & \"${app.deck.exe}\" ${verb} ${quoted}\r" } else { " clear; '${app.deck.exe}' ${verb} ${quoted}\r" }
         ft_type(mut app, win_id, pane, cmd, mux)
@@ -136,19 +128,6 @@ priv fn ft_close_session(mut app: BtApp, win_id: u64, ti: u64, ask: bool, mux: v
         last -= 1u64
         bt_close_tab_force(mut app, win_id, last, mux, now_ns)
     }
-}
-
-/// `fruit-terminal open` in a shell asks for a tab of its own. Only programs that can read this
-/// account's private key file can ask, so text printed from elsewhere cannot open anything.
-priv fn ft_asked_open(mut app: BtApp, win_id: u64, title: str, body: str) -> bool {
-    if app.deck.open_key.is_empty() || title != "fruit-open:${app.deck.open_key}" { return false }
-    if app.deck.asked.len() < 8u64 { app.deck.asked.push((win_id, body.clone())) }
-    true
-}
-
-priv fn ft_file_title(path: str) -> str {
-    let name: str = try { std.path.file_name(path)? } catch { std.NotFound { .. } => "File" }
-    ch_sanitize_title(name)
 }
 
 priv fn ft_save_shortcut(mut app: BtApp, win_id: u64, title: str, cmd: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
@@ -259,8 +238,6 @@ priv fn ft_exec(mut app: BtApp, win_id: u64, action: BtAction, mux: view BtMux, 
             ft_refresh_backups(mut app, win_id)
         }
         .OpenRemote => ft_open_overlay(mut app, win_id, .Settings { tab: .Remote }),
-        .BrowseWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Browse, text: "" }),
-        .OpenFile => ft_open_overlay(mut app, win_id, .Rename { target: .File, text: "" }),
         .ReadWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Web(false), text: "https://" }),
         .InspectWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Web(true), text: "https://" }),
         .ExpandWindow => app.deck.expand = .Some((win_id, false)),
@@ -436,8 +413,6 @@ priv fn ft_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns:
                     .Session(raw) => if ft_tab_by_raw(app.wins[wi].model, raw) is .Some(t) {
                         let _ = ly_rename_tab(mut app.wins[wi].model.ws, t, if name.is_empty() { .None } else { .Some(name) })
                     },
-                    .Browse => ft_open_tool(mut app, win_id, "browse", br_address(name), "Browser", mux, now_ns),
-                    .File => if !name.is_empty() { ft_open_tool(mut app, win_id, "open --here", br_home(name), ft_file_title(name), mux, now_ns) },
                     .Server => ft_connect(mut app, win_id, name, mux, now_ns),
                     .Find => if ft_first_match(app.wins[wi].model, name) is .Some(ti) { bt_exec_action(mut app, win_id, .SelectTab(ti), mux, now_ns) },
                     .EditShortcut(k) => match au_typed(name) {
@@ -489,7 +464,6 @@ priv fn ft_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns:
             ft_open_overlay(mut app, win_id, .Rename { target: .EditShortcut(k), text })
         }
         .DropShortcut(k) => ft_drop_shortcut(mut app, win_id, k, mux, now_ns),
-        .OpenBrowser => ft_open_tool(mut app, win_id, "browse", "about:blank", "Browser", mux, now_ns),
         .OpenOverview => ft_exec(mut app, win_id, .OpenOverview, mux, now_ns),
         .OverviewPick(t) => {
             ft_open_overlay(mut app, win_id, .None)
@@ -908,10 +882,6 @@ priv fn ft_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { FtMacSys, 
     mc_tick(mut app, mux, now_ns)
     rm_tick(mut app, mux, now_ns)
     ft_move_displays(mut app)
-    if app.deck.asked.len() > 0u64 {
-        let asked = std.mem.replace(mut app.deck.asked, Vec.new<(u64, str)>())
-        for (w, path) in move asked { ft_open_tool(mut app, w, "open --here", path, ft_file_title(path), mux, now_ns) }
-    }
     if app.deck.expand is .Some((id, by_title)) {
         app.deck.expand = .None
         ft_expand_window(mut app, id, by_title)
@@ -961,7 +931,6 @@ priv fn ft_begin(mut app: BtApp) needs { FtMacSys, std.sys.Random, std.sys.Fs, s
     if app.is_headless || app.is_demo { return }
     sm_stay_awake()
     app.deck.agents = ft_find_agents(app.home)
-    app.deck.open_key = rm_load_key_at("${ss_dir_of(app.cfg_store.path)}/open.key")
     // Files here hold folder names and settings: keep them private to this account.
     let dir = ss_dir_of(app.cfg_store.path)
     if !dir.is_empty() {

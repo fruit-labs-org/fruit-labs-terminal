@@ -253,8 +253,6 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .OpenBackups => BtAction.OpenBackups,
         .OpenRemote => BtAction.OpenRemote,
         .ReadWeb => BtAction.ReadWeb,
-        .BrowseWeb => BtAction.BrowseWeb,
-        .OpenFile => BtAction.OpenFile,
         .ExpandWindow => BtAction.ExpandWindow,
         .ToggleFullScreen => BtAction.ToggleFullScreen,
         .NewShortcut => BtAction.NewShortcut,

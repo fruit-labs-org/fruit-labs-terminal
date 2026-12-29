@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: { half: [window, rest] }
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -61,7 +61,7 @@ jobs:
           $files = Get-ChildItem src\*_tests.blood | Where-Object { ($_.Name -match $big) -eq ('${{ matrix.half }}' -eq 'window') } | ForEach-Object { "src/$($_.Name)" }
           blood test $files
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

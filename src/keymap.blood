@@ -58,8 +58,6 @@ priv enum BtAction {
     WindowOnNextDisplay,
     OpenRemote,
     ReadWeb,
-    BrowseWeb,
-    OpenFile,
     ConnectSsh,
     SearchSessions,
     NewSession,
@@ -139,7 +137,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 82] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 80] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -199,8 +197,6 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 82] = [
     (BtAction.WindowOnNextDisplay, "new_window_next_display"),
     (BtAction.OpenRemote, "remote_access"),
     (BtAction.ReadWeb, "read_web_page"),
-    (BtAction.BrowseWeb, "browse_web"),
-    (BtAction.OpenFile, "open_file"),
     (BtAction.ExpandWindow, "expand_window"),
     (BtAction.ToggleFullScreen, "toggle_fullscreen"),
     (BtAction.NewShortcut, "new_shortcut"),
@@ -724,8 +720,6 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .WindowOnNextDisplay
         | .OpenRemote
         | .ReadWeb
-        | .BrowseWeb
-        | .OpenFile
         | .ConnectSsh
         | .SearchSessions
         | .NewSession
@@ -1097,8 +1091,6 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Move Window to Next Display", "Window", .NextDisplay)
     km_push_palette_cmd(mut out, bindings, platform, "New Window on Next Display", "Window", .WindowOnNextDisplay)
     km_push_palette_cmd(mut out, bindings, platform, "Remote Access", "Tools", .OpenRemote)
-    km_push_palette_cmd(mut out, bindings, platform, "Open Browser", "Tools", .BrowseWeb)
-    km_push_palette_cmd(mut out, bindings, platform, "Open File", "Tools", .OpenFile)
     km_push_palette_cmd(mut out, bindings, platform, "Connect to a Server (SSH)", "Tools", .ConnectSsh)
     km_push_palette_cmd(mut out, bindings, platform, "New Shortcut", "Tools", .NewShortcut)
     km_push_palette_cmd(mut out, bindings, platform, "New Automation", "Tools", .NewAutomation)

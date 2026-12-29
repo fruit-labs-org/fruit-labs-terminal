@@ -3276,7 +3276,6 @@ priv fn bt_dispatch_pane_actions(
                 dm_open_link(target, !is_remote)
             }
             .OscExt(ext) => {
-                if ext is .Notification { title, body } && ft_asked_open(mut app, win_id, title, body) { continue }
                 if ext is .Notification { .. } | .KittyNotification { .. } { ft_flag_attention(mut app.wins[wi].model, pi) }
                 if !apply_workspace_osc_ext(mut app.wins[wi].model, pane_id, pi, ext, mut sync_cursor) {
                     dm_handle_osc_ext(ext, mut app.wins[wi].model.panes[pi].notif_buf)
@@ -4723,7 +4722,7 @@ priv fn bt_exec_action(
         .FontIncrease => bt_set_font_size(mut app, win_id, app.cfg.font_size + 1.0, mux, now_ns),
         .FontDecrease => bt_set_font_size(mut app, win_id, app.cfg.font_size - 1.0, mux, now_ns),
         .FontReset => bt_set_font_size(mut app, win_id, dm_FONT_SIZE_PT, mux, now_ns),
-        .ToggleSidebar | .OpenOverview | .NextWaiting | .RenameSession | .NewGroup | .RenameGroup | .NextGroup | .PrevGroup | .MoveToNextGroup | .ToggleBroadcast | .NextDisplay | .WindowOnNextDisplay | .OpenBackups | .OpenRemote | .ReadWeb | .BrowseWeb | .OpenFile | .ConnectSsh | .SearchSessions | .NewSession | .NewShortcut | .RemoveSaved(_) | .ExpandWindow | .ToggleFullScreen | .NewAutomation | .OpenServer(_) | .RunAutomation(_) | .InspectWeb | .LaunchAgent(_) => ft_exec(mut app, win_id, action, mux, now_ns),
+        .ToggleSidebar | .OpenOverview | .NextWaiting | .RenameSession | .NewGroup | .RenameGroup | .NextGroup | .PrevGroup | .MoveToNextGroup | .ToggleBroadcast | .NextDisplay | .WindowOnNextDisplay | .OpenBackups | .OpenRemote | .ReadWeb | .ConnectSsh | .SearchSessions | .NewSession | .NewShortcut | .RemoveSaved(_) | .ExpandWindow | .ToggleFullScreen | .NewAutomation | .OpenServer(_) | .RunAutomation(_) | .InspectWeb | .LaunchAgent(_) => ft_exec(mut app, win_id, action, mux, now_ns),
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
         .JumpPrevPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(-1i64), mux, now_ns),
         .JumpNextPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(1i64), mux, now_ns),
@@ -4762,7 +4761,7 @@ priv fn bt_handle_msg(
     now_ns: u64,
 ) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     match msg {
-        .ToggleSidebar | .StepSidebar(_) | .ShrinkSidebar | .OpenBrowser | .ExpandWindow | .NewShortcut | .SearchSessions | .NewSession | .CloseSession(_) | .EditShortcuts | .EditShortcut(_) | .DropShortcut(_) | .ToggleUsage | .ToggleAgentNotify | .ToggleRestore | .ToggleResume | .SetAccent(_) | .ToggleGroup(_) | .NewInGroup(_) | .NewGroup | .CycleGroupColor(_) | .RenameGroup(_) | .RenameSession(_) | .RenameAccept | .Launch(_) | .OpenOverview | .OverviewPick(_) | .BackupNow | .RestoreBackup(_) | .RevealBackups | .SetMcp(_) | .CopyMcpSetup(_) | .SetRemote(_) | .SetRemoteLan(_) | .CopyRemoteLink | .OpenRemoteLink | .NewRemoteKey => ft_msg(mut app, win_id, msg, mux, now_ns),
+        .ToggleSidebar | .StepSidebar(_) | .ShrinkSidebar | .ExpandWindow | .NewShortcut | .SearchSessions | .NewSession | .CloseSession(_) | .EditShortcuts | .EditShortcut(_) | .DropShortcut(_) | .ToggleUsage | .ToggleAgentNotify | .ToggleRestore | .ToggleResume | .SetAccent(_) | .ToggleGroup(_) | .NewInGroup(_) | .NewGroup | .CycleGroupColor(_) | .RenameGroup(_) | .RenameSession(_) | .RenameAccept | .Launch(_) | .OpenOverview | .OverviewPick(_) | .BackupNow | .RestoreBackup(_) | .RevealBackups | .SetMcp(_) | .CopyMcpSetup(_) | .SetRemote(_) | .SetRemoteLan(_) | .CopyRemoteLink | .OpenRemoteLink | .NewRemoteKey => ft_msg(mut app, win_id, msg, mux, now_ns),
         .SelectTab(idx) => {
             // Picking a session ends the search for one.
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) && ft_find_text(app.wins[wi].model) is .Some(_) { ft_open_overlay(mut app, win_id, .None) }
@@ -5335,7 +5334,7 @@ priv fn bt_handle_overlay_event(
         if (app.wins[wi].model.overlay is .Rename { .. } | .Overview { .. }) && (ev.a == 118i32 || ev.a == 86i32) {
             let held: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
             if (held.super_key || held.ctrl) && !held.alt {
-                if app.wins[wi].sh.clipboard_read() is .Some(clip) { ft_rename_type(mut app.wins[wi], br_plain(clip).trim()) }
+                if app.wins[wi].sh.clipboard_read() is .Some(clip) { ft_rename_type(mut app.wins[wi], ft_plain(clip).trim()) }
                 return
             }
         }
@@ -6916,9 +6915,6 @@ pub fn main() -> u8 {
                     std.sys.Process.ignore_sigpipe()
                     let words: Vec<str> = std.os.args()
                     if words.len() > 0u64 && (words[0] == "read" || words[0] == "dom") { return wb_main(words) }
-                    if words.len() > 0u64 && (words[0] == "browse" || words[0] == "open") {
-                        return provide { CnExecSys, terminal.HostSys, std.os.ExitCleanup } { if words[0] == "open" { op_main(words) } else { br_main(words) } }
-                    }
                     if words.len() > 0u64 && (words[0] == "ssh" || words[0] == "run") {
                         return provide { CnExecSys } { if words[0] == "ssh" { cn_ssh_main(words) } else { cn_run_main(words) } }
                     }
