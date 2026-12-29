@@ -38,6 +38,47 @@ jobs:
           /tmp/try/*/bin/fruit-terminal --demo --headless-mode deck --screenshot dist/picture-linux-${{ matrix.arch }}.png
       - uses: actions/upload-artifact@v7
         with: { name: "linux-${{ matrix.arch }}", path: "dist/*.*", if-no-files-found: error }
+  # Blood has no Intel Mac toolchain, so an Apple silicon Mac builds both apps.
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | bash -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: scripts/package-mac.sh --arch arm64
+      - run: scripts/package-mac.sh --arch x86_64
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: "dist/*.dmg*", if-no-files-found: error }
+      - uses: actions/upload-artifact@v7
+        with: { name: macos-zip, path: "dist/*.zip*", if-no-files-found: error }
+  mac-runs:
+    needs: mac
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v7
+        with: { name: macos-zip, path: dist }
+      - name: The packed app starts and draws
+        run: |
+          uname -m; sysctl -n machdep.cpu.brand_string
+          (cd dist && shasum -a 256 -c *-${{ matrix.arch }}.zip.sha256)
+          mkdir try && ditto -x -k dist/*-${{ matrix.arch }}.zip try
+          app="try/Fruit Terminal.app"; codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/fruit-terminal" --version
+          mkdir picture && "$app/Contents/MacOS/fruit-terminal" --demo --headless-mode deck --screenshot picture/picture-macos-${{ matrix.arch }}.png
+          open -n "$app"; sleep 8; pgrep -fl "Fruit Terminal.app/Contents/MacOS/fruit-terminal"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: "picture-macos-${{ matrix.arch }}", path: picture, if-no-files-found: warn }
   windows-tests:
     strategy:
       fail-fast: false

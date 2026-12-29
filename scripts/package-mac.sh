@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Build "Fruit Terminal.app" and pack it as a .dmg and .zip.
 #
-# Usage: scripts/package-mac.sh [--version X.Y.Z] [--bin PATH] [--out DIR] [--install]
+# Usage: scripts/package-mac.sh [--version X.Y.Z] [--arch arm64|x86_64] [--bin PATH] [--out DIR] [--install]
+#   --arch      the Mac to build for (default: this one); x86_64 is for Intel Macs
 #   --install   also copy the app to /Applications
 # Signing: ad hoc unless SIGN_ID names a "Developer ID Application" identity. With NOTARY_PROFILE
 # (made by `xcrun notarytool store-credentials`) the .dmg is notarized as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=""; bin=""; out="dist"; install=0
+version=""; bin=""; out="dist"; install=0; arch="$(uname -m)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2"; shift 2 ;;
+    --arch) arch="$2"; shift 2 ;;
     --bin) bin="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --install) install=1; shift ;;
@@ -18,11 +20,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$version" ] || version="$(sed -n 's/^ *version: "\(.*\)".*/\1/p' package.blood | head -1)"
-arch="$(uname -m)"
+case "$arch" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+  *) echo "unknown Mac: $arch" >&2; exit 2 ;;
+esac
 mkdir -p "$out"
-if [ -z "$bin" ]; then bin="$out/fruit-terminal.bin"; blood build --release fruit.main -o "$bin"; fi
+if [ -z "$bin" ]; then bin="$out/fruit-terminal-$arch.bin"; blood build --release fruit.main --target "$target" -o "$bin"; fi
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 app="$work/dmg/Fruit Terminal.app"
+[ "$(lipo -archs "$bin")" = "$arch" ] || { echo "$bin is not built for $arch" >&2; exit 1; }
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/Fonts"
 install -m 755 "$bin" "$app/Contents/MacOS/fruit-terminal"
 strip -x "$app/Contents/MacOS/fruit-terminal" 2>/dev/null || true
