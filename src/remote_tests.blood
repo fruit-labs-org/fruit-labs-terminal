@@ -1,0 +1,60 @@
+namespace fruit
+
+test "requests are read in pieces and unusual ones refused" {
+    let ok = "POST /api/call HTTP/1.1\r\nHost: x\r\nauthorization: Bearer abc\r\nContent-Length: 4\r\n\r\nbody"
+    for cut in 0..ok.len() { assert rm_parse(std.bytes.of_str(ok[0u64..cut]).view_of()) is .More }
+    let .Ready(req) = rm_parse(std.bytes.of_str(ok).view_of()) else { assert false; return }
+    assert req == RmRequest { method: "POST", path: "/api/call", key: "abc", body: "body" }
+    for bad in [
+        "GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+        "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+        "GET / HTTP/1.1\r\nContent-Length: 9999999\r\n\r\n",
+        "GET http://x/ HTTP/1.1\r\n\r\n", "GET /\r\n\r\n", "\r\n\r\n", "GET / HTTP/1.1\r\nnocolon\r\n\r\n",
+    ] { assert rm_parse(std.bytes.of_str(bad).view_of()) is .Bad }
+    assert rm_parse(std.bytes.of_str("A".repeat(20_000u64)).view_of()) is .Bad
+}
+
+test "only the exact key opens remote access" {
+    let key = rm_key_of([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 255u8, 254u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8, 46u8, 47u8])
+    assert key.len() == 26u64
+    assert rm_key_ok(key, key)
+    assert !rm_key_ok(key, "") && !rm_key_ok("", "") && !rm_key_ok(key, key[0u64..25u64]) && !rm_key_ok(key, "${key}a")
+    assert !rm_key_ok(key, "${key[0u64..25u64]}!")
+}
+
+test "stream addresses accept session ids only" {
+    assert rm_stream_session("/api/stream") == .Some("")
+    assert rm_stream_session("/api/stream?s=1.24") == .Some("1.24")
+    for bad in ["/api/stream?s=1\"", "/api/stream?s=../x", "/api/streamx", "/api/stream?t=1"] { assert rm_stream_session(bad) is .None }
+}
+
+test "the offered address is the home network one" {
+    let lo: u32 = 0x7F00_0001
+    let vpn: u32 = 0x6440_0001
+    let ten: u32 = 0x0A00_0005
+    let home: u32 = 0xC0A8_0114
+    let auto: u32 = 0xA9FE_0101
+    assert rm_pick_address([lo, auto]) is .None
+    assert rm_pick_address([lo, vpn, home, ten]) == .Some(home)
+    assert rm_pick_address([vpn, ten]) == .Some(ten)
+    assert rm_link(home, 7420u64, "k") == "http://192.168.1.20:7420/#k=k"
+}
+
+test "screen rows carry colours, wide characters and no passwords" {
+    let term = vt.Terminal.new(3u64, 20u64)
+    term.feed_str("a\"\x1b[1;38;2;1;2;3mB\x1b[0m日x\r\n\x1b[8msecret\x1b[0m")
+    let ansi = bt_make_theme(BT_THEME_PALETTES[0]).ansi
+    assert rm_row(term, ansi, 0u64, 20u64) == "[[\"a\\\"\",-1,-1,0],[\"B\",66051,-1,1],[\"日\",-1,-1,64],[\"x\",-1,-1,0]]"
+    assert !rm_row(term, ansi, 1u64, 20u64).contains("secret")
+    assert rm_row(term, ansi, 2u64, 20u64) == "[]"
+    term.feed_str("\r\nதமிழ்")
+    assert rm_row(term, ansi, 2u64, 20u64).contains("தமிழ்")
+}
+
+test "the pairing code fits and has its fixed patterns" {
+    let .Some(d) = qr_encode("http://192.168.100.100:7420/#k=abcdefghijkmnpqrstuvwxyz23") else { assert false; return }
+    assert d.len() == QR_SIZE * QR_SIZE
+    assert d[0] && d[6] && !d[7] && d[30] && !d[29] && d[29u64 * QR_SIZE + 8u64]
+    assert qr_encode("x".repeat(107u64)) is .None && qr_encode("x".repeat(106u64)) is .Some(_)
+}

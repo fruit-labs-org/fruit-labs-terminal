@@ -1,0 +1,718 @@
+/// Process, memory and display queries for Fruit Terminal (`namespace fruit`).
+///
+/// Asks the system directly: no helper processes (`ps`, `top`) are
+/// ever spawned, so sampling every session costs a handful of syscalls.
+namespace fruit
+
+priv const SM_PIDINFO_ALL: i32 = 2i32
+priv const SM_PIDINFO_ALL_BYTES: u64 = 232u64
+priv const SM_LIST_BY_PPID: u32 = 6u32
+priv const SM_MAX_CHILDREN: u64 = 256u64
+priv const SM_MAX_TREE: u64 = 512u64
+priv const SM_ARGS_BYTES: u64 = 16_384u64
+priv const SM_MAX_DISPLAYS: u64 = 16u64
+/// `/proc` counts time in hundredths of a second on every Linux.
+priv const SM_LINUX_TICK_NS: u64 = 10_000_000u64
+/// `O_RDONLY | O_CLOEXEC`.
+priv const SM_LINUX_CLOEXEC: i32 = 0x80000i32
+/// `sizeof(PROCESSENTRY32W)` on 64-bit Windows.
+priv const SM_WIN_ENTRY_BYTES: u64 = 568u64
+priv const SM_WIN_MAX_PROCS: u64 = 16_384u64
+priv const SM_WIN_BAD_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+/// `PROCESS_QUERY_LIMITED_INFORMATION`.
+priv const SM_WIN_QUERY: u32 = 0x1000u32
+/// `ProcessCommandLineInformation`.
+priv const SM_WIN_COMMAND_LINE: i32 = 60i32
+
+@derive(Copy)
+@repr(C)
+priv struct SmCgRect { x: f64, y: f64, w: f64, h: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct SmTimebase { numer: u32, denom: u32 }
+
+/// The system calls behind every query here. macOS asks `libproc`, `sysctl` and CoreGraphics, Linux
+/// reads `/proc`, and Windows asks kernel32, ntdll and user32.
+priv extern service FtMacSys {
+    @target(os: "macos")
+    priv fn objc_class(@ptr name: [u8]) -> u64 = "objc_getClass";
+    @target(os: "macos")
+    priv fn objc_selector(@ptr name: [u8]) -> u64 = "sel_registerName";
+    @target(os: "macos")
+    priv fn objc_selector_text(sel: u64) -> u64 = "sel_getName";
+    @target(os: "macos")
+    priv fn objc_send(to: u64, sel: u64, a: u64) -> u64 = "objc_msgSend";
+    @target(os: "macos")
+    priv fn objc_send_text(to: u64, sel: u64, @ptr a: [u8]) -> u64 = "objc_msgSend";
+    @target(os: "macos")
+    priv fn objc_send_two(to: u64, sel: u64, a: u64, b: u64) -> u64 = "objc_msgSend";
+    @target(os: "windows")
+    priv fn window_of(host: u64) -> u64 = "blood_win_hwnd_for_host";
+    @target(os: "windows")
+    priv fn show_window(window: u64, how: i32) -> i32 = "ShowWindow";
+    @target(os: "windows")
+    priv fn is_zoomed(window: u64) -> i32 = "IsZoomed";
+    @target(os: "macos")
+    priv fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn proc_listpids(kind: u32, info: u32, @ptr mut out: [i32], size: i32) -> i32 = "proc_listpids";
+    @target(os: "macos")
+    priv fn sysctl(@ptr mut name: [i32], n: u32, @ptr mut out: [u8], mut len: u64, @ptr newp: Option<[u8]>, newlen: u64) -> i32 = "sysctl";
+    @target(os: "macos")
+    priv fn timebase(mut out: SmTimebase) -> i32 = "mach_timebase_info";
+    @target(os: "macos")
+    priv fn display_list(max: u32, @ptr mut out: [u32], mut count: u32) -> i32 = "CGGetActiveDisplayList";
+    @target(os: "macos")
+    priv fn display_bounds(id: u32) -> SmCgRect = "CGDisplayBounds";
+    @target(os: "linux", os: "macos")
+    priv fn localtime(@ptr secs: [i64], @ptr mut out: [u8]) -> u64 = "localtime_r";
+    @target(os: "linux", os: "macos")
+    priv fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
+    @target(os: "linux")
+    priv fn page_size() -> i32 = "getpagesize";
+    @target(os: "linux")
+    priv fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open";
+    @target(os: "linux")
+    priv fn read(fd: i32, @ptr mut out: [u8], size: u64) -> i64 = "read";
+    @target(os: "linux")
+    priv fn close(fd: i32) -> i32 = "close";
+    @target(os: "linux")
+    priv fn read_link(@ptr path: [u8], @ptr mut out: [u8], size: u64) -> i64 = "readlink";
+    @target(os: "linux")
+    priv fn list_dir(fd: i32, @ptr mut out: [u8], size: u64) -> i64 = "getdents64";
+    @target(os: "windows")
+    priv fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    @target(os: "windows")
+    priv fn process_first(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32FirstW";
+    @target(os: "windows")
+    priv fn process_next(snap: u64, @ptr mut entry: [u8]) -> i32 = "Process32NextW";
+    @target(os: "windows")
+    priv fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    @target(os: "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn process_times(handle: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    @target(os: "windows")
+    priv fn process_memory(handle: u64, @ptr mut out: [u8], size: u32) -> i32 = "K32GetProcessMemoryInfo";
+    @target(os: "windows")
+    priv fn image_name(handle: u64, flags: u32, @ptr mut out: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW";
+    @target(os: "windows")
+    priv fn query_process(handle: u64, class: i32, @ptr mut out: [u8], size: u32, mut used: u32) -> i32 = "NtQueryInformationProcess";
+    @target(os: "windows")
+    priv fn memory_status(@ptr mut out: [u8]) -> i32 = "GlobalMemoryStatusEx";
+    @target(os: "windows")
+    priv fn time_zone(@ptr mut out: [u8]) -> u32 = "GetTimeZoneInformation";
+    @target(os: "windows")
+    priv fn display_device(@ptr name: Option<[u16]>, index: u32, @ptr mut out: [u8], flags: u32) -> i32 = "EnumDisplayDevicesW";
+    @target(os: "windows")
+    priv fn display_mode(@ptr name: [u16], mode: u32, @ptr mut out: [u8]) -> i32 = "EnumDisplaySettingsW";
+    /// `point` packs the two 32-bit coordinates, as the x64 call passes `POINT`.
+    @target(os: "windows")
+    priv fn monitor_at(point: u64, flags: u32) -> u64 = "MonitorFromPoint";
+    @target(os: "windows")
+    priv fn monitor_dpi(monitor: u64, kind: i32, mut x: u32, mut y: u32) -> i32 = "GetDpiForMonitor";
+}
+
+/// One process as reported by the kernel.
+@derive(Copy, Eq, Show)
+priv struct SmProc {
+    pid: i32,
+    ppid: i32,
+    /// Foreground process group of the controlling terminal: what the user is looking at.
+    tty_pgid: i32,
+    rss: u64,
+    cpu_ns: u64,
+    has_tty: bool,
+    /// Start time in microseconds.
+    started: u64,
+}
+
+/// Everything one session uses, summed over its process tree.
+@derive(Copy, Eq, Show)
+priv struct SmUsage {
+    procs: u64 = 0u64,
+    rss: u64 = 0u64,
+    cpu_ns: u64 = 0u64,
+}
+
+priv fn sm_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn sm_u64(b: [u8], at: u64) -> u64 {
+    sm_u32(b, at).to_u64() | (sm_u32(b, at + 4u64).to_u64() << 32u64)
+}
+
+priv fn sm_i32(b: [u8], at: u64) -> i32 {
+    let v = sm_u32(b, at)
+    if v >= 0x8000_0000 { (v.to_i64() - 0x1_0000_0000i64).to_i32() } else { v.to_i32() }
+}
+
+priv fn sm_ticks_to_ns(ticks: u64) -> u64 needs { FtMacSys } {
+    if !(std.os.target() is .MacOs) { return ticks }
+    let tb = SmTimebase { numer: 0u32, denom: 0u32 }
+    if FtMacSys.timebase(mut tb) != 0i32 || tb.denom == 0u32 { return ticks }
+    (ticks.to_f64() * tb.numer.to_f64() / tb.denom.to_f64()).to_u64()
+}
+
+/// One row of the Windows process list. Other systems look children up directly and leave it empty.
+@derive(Copy, Eq, Show)
+priv struct SmRow { pid: i32, ppid: i32, is_shell: bool, is_host: bool }
+
+/// The process list at one moment. Windows can only list every process at once, so callers that
+/// look at many sessions take one table and pass it to `sm_proc_in` and `sm_usage_in`.
+priv struct SmTable { rows: Vec<SmRow> }
+
+priv fn sm_table() -> SmTable needs { FtMacSys } {
+    let rows: Vec<SmRow> = Vec.new<SmRow>()
+    if std.os.target() is .Windows {
+        let snap = FtMacSys.snapshot(2u32, 0u32)
+        if snap == 0u64 || snap == SM_WIN_BAD_HANDLE { return SmTable { rows } }
+        let entry: Vec<u8> = Vec.filled<u8>(SM_WIN_ENTRY_BYTES, 0u8)
+        entry[0] = (SM_WIN_ENTRY_BYTES % 256u64).to_u8()
+        entry[1] = (SM_WIN_ENTRY_BYTES / 256u64).to_u8()
+        let more = FtMacSys.process_first(snap, mut entry.items.slice_mut(0u64, SM_WIN_ENTRY_BYTES))
+        while more != 0i32 && rows.len() < SM_WIN_MAX_PROCS {
+            let name = sm_wide(entry.view_of(), 44u64, 260u64)
+            rows.push(SmRow {
+                pid: sm_i32(entry.view_of(), 8u64),
+                ppid: sm_i32(entry.view_of(), 32u64),
+                is_shell: sm_is_win_shell(name),
+                is_host: name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("OpenConsole.exe"),
+            })
+            more = FtMacSys.process_next(snap, mut entry.items.slice_mut(0u64, SM_WIN_ENTRY_BYTES))
+        }
+        let _ = FtMacSys.close_handle(snap)
+    }
+    SmTable { rows }
+}
+
+/// Little-endian UTF-16 text of at most `max` units starting at byte `at`, up to its NUL.
+priv fn sm_wide(b: [u8], at: u64, max: u64) -> str {
+    let units: Vec<u16> = Vec.new<u16>()
+    let i = at
+    while i + 1u64 < b.len() && units.len() < max {
+        let unit = b[i].to_u16() | (b[i + 1u64].to_u16() << 8u16)
+        if unit == 0u16 { break }
+        units.push(unit)
+        i += 2u64
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+priv fn sm_is_win_shell(name: str) -> bool {
+    for shell in ["cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "sh.exe"] {
+        if name.eq_ignore_ascii_case(shell) { return true }
+    }
+    false
+}
+
+priv fn sm_c_path(path: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(path)
+    raw.push(0u8)
+    raw
+}
+
+/// Reads a small `/proc` file, or nothing when the process has ended.
+priv fn sm_read_proc(path: str) -> Vec<u8> needs { FtMacSys } {
+    let out: Vec<u8> = Vec.new<u8>()
+    if std.os.target() is .Linux {
+        let fd = FtMacSys.open(sm_c_path(path).view_of(), SM_LINUX_CLOEXEC, 0u32)
+        if fd < 0i32 { return out }
+        let chunk: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+        while out.len() < SM_ARGS_BYTES {
+            let n = FtMacSys.read(fd, mut chunk.items.slice_mut(0u64, 4_096u64), 4_096u64)
+            if n <= 0i64 { break }
+            for i in 0..n.to_u64() { out.push(chunk[i]) }
+        }
+        let _ = FtMacSys.close(fd)
+    }
+    out
+}
+
+/// Whitespace-separated numbers; anything that is not a plain number reads as `0`.
+priv fn sm_numbers(raw: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new<i64>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && raw[i] <= ' ' { i += 1u64 }
+        if i >= raw.len() { break }
+        let minus = raw[i] == '-'
+        if minus { i += 1u64 }
+        let n: i64 = 0i64
+        while i < raw.len() && raw[i] > ' ' {
+            if raw[i] >= '0' && raw[i] <= '9' { n = n.saturating_mul(10i64).saturating_add((raw[i] - '0').to_i64()) }
+            i += 1u64
+        }
+        out.push(if minus { -n } else { n })
+    }
+    out
+}
+
+/// Parses `/proc/<pid>/stat`. The program name may hold spaces and brackets, so fields count from
+/// the last `)`. `page` is the page size.
+priv fn sm_parse_stat(pid: i32, raw: [u8], page: u64) -> Option<SmProc> {
+    let end = raw.len()
+    while end > 0u64 && raw[end - 1u64] != ')' { end -= 1u64 }
+    if end == 0u64 { return .None }
+    // After the name: state ppid pgrp session tty_nr tpgid ... utime(11) stime(12) ... starttime(19) vsize(20) rss(21).
+    let f = sm_numbers(raw[end..raw.len()])
+    if f.len() < 22u64 { return .None }
+    .Some(SmProc {
+        pid,
+        ppid: f[1].to_i32(),
+        tty_pgid: f[5].to_i32(),
+        rss: std.num.max(f[21], 0i64).to_u64().saturating_mul(page),
+        cpu_ns: std.num.max(f[11].saturating_add(f[12]), 0i64).to_u64().saturating_mul(SM_LINUX_TICK_NS),
+        has_tty: f[4] != 0i64,
+        started: std.num.max(f[19], 0i64).to_u64().saturating_mul(SM_LINUX_TICK_NS / 1_000u64),
+    })
+}
+
+/// A process without its foreground job, which on Windows takes the whole process list.
+priv fn sm_proc_alone(pid: i32) -> Option<SmProc> needs { FtMacSys } {
+    if pid <= 0i32 { return .None }
+    if std.os.target() is .MacOs {
+        let raw: Vec<u8> = Vec.filled<u8>(SM_PIDINFO_ALL_BYTES, 0u8)
+        let got = FtMacSys.proc_pidinfo(pid, SM_PIDINFO_ALL, 0u64, mut raw.items.slice_mut(0u64, SM_PIDINFO_ALL_BYTES), SM_PIDINFO_ALL_BYTES.to_i32())
+        if got != SM_PIDINFO_ALL_BYTES.to_i32() { return .None }
+        let b = raw.view_of()
+        return .Some(SmProc {
+            pid,
+            ppid: sm_u32(b, 16u64).to_i32(),
+            tty_pgid: sm_u32(b, 112u64).to_i32(),
+            rss: sm_u64(b, 144u64),
+            cpu_ns: sm_ticks_to_ns(sm_u64(b, 152u64).saturating_add(sm_u64(b, 160u64))),
+            has_tty: sm_u32(b, 108u64) != 0xFFFF_FFFF,
+            started: sm_u64(b, 120u64).saturating_mul(1_000_000u64).saturating_add(sm_u64(b, 128u64)),
+        })
+    }
+    if std.os.target() is .Linux {
+        return sm_parse_stat(pid, sm_read_proc("/proc/${pid}/stat").view_of(), std.num.max(FtMacSys.page_size(), 1i32).to_u64())
+    }
+    if std.os.target() is .Windows {
+        let handle = FtMacSys.open_process(SM_WIN_QUERY, 0i32, pid.to_u32())
+        if handle == 0u64 { return .None }
+        let created: u64 = 0u64
+        let exited: u64 = 0u64
+        let kernel: u64 = 0u64
+        let user: u64 = 0u64
+        let timed = FtMacSys.process_times(handle, mut created, mut exited, mut kernel, mut user)
+        let mem: Vec<u8> = Vec.filled<u8>(72u64, 0u8)
+        mem[0] = 72u8
+        let sized = FtMacSys.process_memory(handle, mut mem.items.slice_mut(0u64, 72u64), 72u32)
+        let _ = FtMacSys.close_handle(handle)
+        // A handle to a process that has ended still opens; its exit time tells.
+        if timed == 0i32 || exited != 0u64 { return .None }
+        return .Some(SmProc {
+            pid,
+            ppid: 0i32,
+            tty_pgid: 0i32,
+            rss: if sized != 0i32 { sm_u64(mem.view_of(), 16u64) } else { 0u64 },
+            cpu_ns: kernel.saturating_add(user).saturating_mul(100u64),
+            has_tty: true,
+            started: created / 10u64,
+        })
+    }
+    .None
+}
+
+/// The job a Windows shell is running: its newest child, looking through `cmd.exe` style wrappers
+/// such as npm's `.cmd` shims.
+priv fn sm_win_foreground(table: SmTable, pid: i32) -> i32 needs { FtMacSys } {
+    let at = pid
+    for _ in 0..8u64 {
+        let newest: Option<SmRow> = .None
+        let born: u64 = 0u64
+        for row in table.rows {
+            if row.ppid != at || row.pid == at || row.is_host { continue }
+            let .Some(p) = sm_proc_alone(row.pid) else { continue }
+            if p.started >= born {
+                born = p.started
+                newest = .Some(row)
+            }
+        }
+        let .Some(row) = newest else { break }
+        at = row.pid
+        if !row.is_shell { break }
+    }
+    at
+}
+
+priv fn sm_proc_in(table: SmTable, pid: i32) -> Option<SmProc> needs { FtMacSys } {
+    let .Some(p) = sm_proc_alone(pid) else { return .None }
+    if std.os.target() is .Windows {
+        for row in table.rows {
+            if row.pid != pid { continue }
+            p.ppid = row.ppid
+            p.has_tty = !row.is_host
+            p.tty_pgid = sm_win_foreground(table, pid)
+            return .Some(p)
+        }
+    }
+    .Some(p)
+}
+
+priv fn sm_proc(pid: i32) -> Option<SmProc> needs { FtMacSys } {
+    if pid <= 0i32 { return .None }
+    sm_proc_in(sm_table(), pid)
+}
+
+priv fn sm_children_in(table: SmTable, pid: i32) -> Vec<i32> needs { FtMacSys } {
+    let out: Vec<i32> = Vec.new<i32>()
+    if pid <= 0i32 { return out }
+    if std.os.target() is .MacOs {
+        let raw: Vec<i32> = Vec.filled<i32>(SM_MAX_CHILDREN, 0i32)
+        let bytes = FtMacSys.proc_listpids(SM_LIST_BY_PPID, pid.to_u32(), mut raw.items.slice_mut(0u64, SM_MAX_CHILDREN), (SM_MAX_CHILDREN * 4u64).to_i32())
+        if bytes <= 0i32 { return out }
+        let n = std.num.min(bytes.to_u64() / 4u64, SM_MAX_CHILDREN)
+        for i in 0..n {
+            if raw[i] > 0i32 { out.push(raw[i]) }
+        }
+    }
+    if std.os.target() is .Linux {
+        // Children belong to the thread that started them, so every thread is asked.
+        for tid in sm_list_numbers("/proc/${pid}/task") {
+            for kid in sm_numbers(sm_read_proc("/proc/${pid}/task/${tid}/children").view_of()) {
+                if kid > 0i64 && out.len() < SM_MAX_CHILDREN { out.push(kid.to_i32()) }
+            }
+        }
+    }
+    if std.os.target() is .Windows {
+        for row in table.rows {
+            if row.ppid == pid && row.pid != pid && out.len() < SM_MAX_CHILDREN { out.push(row.pid) }
+        }
+    }
+    out
+}
+
+priv fn sm_children(pid: i32) -> Vec<i32> needs { FtMacSys } {
+    if pid <= 0i32 { return Vec.new<i32>() }
+    sm_children_in(sm_table(), pid)
+}
+
+/// Entries of a `/proc` folder whose names are numbers.
+priv fn sm_list_numbers(dir: str) -> Vec<i32> needs { FtMacSys } {
+    let out: Vec<i32> = Vec.new<i32>()
+    if std.os.target() is .Linux {
+        let fd = FtMacSys.open(sm_c_path(dir).view_of(), SM_LINUX_CLOEXEC, 0u32)
+        if fd < 0i32 { return out }
+        let raw: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
+        loop {
+            let got = FtMacSys.list_dir(fd, mut raw.items.slice_mut(0u64, 8_192u64), 8_192u64)
+            if got <= 0i64 { break }
+            // linux_dirent64: record length at byte 16, name at 19.
+            let at: u64 = 0u64
+            while at + 19u64 < got.to_u64() {
+                let size = raw[at + 16u64].to_u64() | (raw[at + 17u64].to_u64() << 8u64)
+                if size < 20u64 || at + size > got.to_u64() { break }
+                let end = at + 19u64
+                while end < at + size && raw[end] != 0u8 { end += 1u64 }
+                let n = sm_numbers(raw.view_of()[at + 19u64..end])
+                if n.len() == 1u64 && n[0] > 0i64 && out.len() < SM_MAX_TREE { out.push(n[0].to_i32()) }
+                at += size
+            }
+        }
+        let _ = FtMacSys.close(fd)
+    }
+    out
+}
+
+/// Sums `root` and everything it started. Bounded, so a fork bomb cannot stall the UI.
+priv fn sm_usage_in(table: SmTable, root: i32) -> SmUsage needs { FtMacSys } {
+    let total = SmUsage {}
+    let queue: Vec<(i32, u64)> = [(root, 0u64)]
+    let at: u64 = 0u64
+    while at < queue.len() && at < SM_MAX_TREE {
+        let (pid, parent_born) = queue[at]
+        at += 1u64
+        if sm_proc_alone(pid) is .Some(p) {
+            // Windows keeps the number of a dead parent, which a new process may have taken since.
+            if std.os.target() is .Windows && p.started < parent_born { continue }
+            total.procs += 1u64
+            total.rss = total.rss.saturating_add(p.rss)
+            total.cpu_ns = total.cpu_ns.saturating_add(p.cpu_ns)
+            for kid in sm_children_in(table, pid) {
+                if queue.len() < SM_MAX_TREE { queue.push((kid, p.started)) }
+            }
+        }
+    }
+    total
+}
+
+priv fn sm_usage(root: i32) -> SmUsage needs { FtMacSys } { sm_usage_in(sm_table(), root) }
+
+/// Splits a Windows command line at spaces outside double quotes; at most 8 parts.
+priv fn sm_split_command(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let word = std.bytes.Bytes.new()
+    let started = false
+    let quoted = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' {
+            quoted = !quoted
+            started = true
+        } else if (b == ' ' || b == '\t') && !quoted {
+            if started {
+                out.push(std.text.from_utf8_lossy(word.view_of()))
+                word = std.bytes.Bytes.new()
+                started = false
+            }
+        } else {
+            word.push_byte(b)
+            started = true
+        }
+        if out.len() == 8u64 { return out }
+    }
+    if started { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    out
+}
+
+/// Splits NUL-separated arguments; at most 8.
+priv fn sm_split_nul(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let from: u64 = 0u64
+    for i in 0..raw.len() {
+        if raw[i] != 0u8 { continue }
+        out.push(std.text.from_utf8_lossy(raw[from..i]))
+        from = i + 1u64
+        if out.len() == 8u64 { return out }
+    }
+    if from < raw.len() { out.push(std.text.from_utf8_lossy(raw[from..raw.len()])) }
+    out
+}
+
+/// Parses `KERN_PROCARGS2`: `argc`, the executable path, NUL padding, then the arguments.
+priv fn sm_parse_args(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n = raw.len()
+    if n < 5u64 { return out }
+    let argc = sm_u32(raw, 0u64).to_u64()
+    let at: u64 = 4u64
+    let take: u64 = 0u64
+    // Slot 0 is the executable path, followed by its padding.
+    while at < n && take <= argc && take < 8u64 {
+        let end = at
+        while end < n && raw[end] != 0u8 { end += 1u64 }
+        out.push(std.text.from_utf8_lossy(raw[at..end]))
+        take += 1u64
+        at = end + 1u64
+        if take == 1u64 {
+            while at < n && raw[at] == 0u8 { at += 1u64 }
+        }
+    }
+    out
+}
+
+/// The executable path, then the arguments with the name the program was started as. Empty when the
+/// process has ended or belongs to someone else.
+priv fn sm_args(pid: i32) -> Vec<str> needs { FtMacSys } {
+    if std.os.target() is .Linux {
+        let args = sm_split_nul(sm_read_proc("/proc/${pid}/cmdline").view_of())
+        if args.len() == 0u64 { return args }
+        let link: Vec<u8> = Vec.filled<u8>(4_096u64, 0u8)
+        let n = FtMacSys.read_link(sm_c_path("/proc/${pid}/exe").view_of(), mut link.items.slice_mut(0u64, 4_096u64), 4_096u64)
+        let out: Vec<str> = [if n > 0i64 { std.text.from_utf8_lossy(link.view_of()[0u64..n.to_u64()]) } else { args[0].clone() }]
+        for a in args { out.push(a.clone()) }
+        return out
+    }
+    if std.os.target() is .Windows {
+        let out: Vec<str> = Vec.new<str>()
+        let handle = if pid > 0i32 { FtMacSys.open_process(SM_WIN_QUERY, 0i32, pid.to_u32()) } else { 0u64 }
+        if handle == 0u64 { return out }
+        let wide: Vec<u16> = Vec.filled<u16>(1_024u64, 0u16)
+        let len: u32 = 1_024u32
+        if FtMacSys.image_name(handle, 0u32, mut wide.items.slice_mut(0u64, 1_024u64), mut len) != 0i32 {
+            out.push(std.utf16.utf16_to_utf8_lossy(wide.view_of()[0u64..std.num.min(len.to_u64(), 1_024u64)]))
+        }
+        // The answer is a UNICODE_STRING whose text follows its 16-byte header.
+        let raw: Vec<u8> = Vec.filled<u8>(65_552u64, 0u8)
+        let used: u32 = 0u32
+        if out.len() == 1u64 && FtMacSys.query_process(handle, SM_WIN_COMMAND_LINE, mut raw.items.slice_mut(0u64, 65_552u64), 65_552u32, mut used) >= 0i32 {
+            let units = (raw[0].to_u64() | (raw[1].to_u64() << 8u64)) / 2u64
+            for part in sm_split_command(sm_wide(raw.view_of(), 16u64, units)) { out.push(part.clone()) }
+        }
+        let _ = FtMacSys.close_handle(handle)
+        return out
+    }
+    if !(std.os.target() is .MacOs) { return Vec.new<str>() }
+    let mib: Vec<i32> = [1i32, 49i32, pid]
+    let raw: Vec<u8> = Vec.filled<u8>(SM_ARGS_BYTES, 0u8)
+    let len: u64 = SM_ARGS_BYTES
+    if FtMacSys.sysctl(mut mib.items.slice_mut(0u64, 3u64), 3u32, mut raw.items.slice_mut(0u64, SM_ARGS_BYTES), mut len, .None, 0u64) != 0i32 {
+        return Vec.new<str>()
+    }
+    sm_parse_args(raw.view_of()[0u64..std.num.min(len, SM_ARGS_BYTES)])
+}
+
+/// Installed memory in bytes, or `0` when unknown.
+priv fn sm_total_memory() -> u64 needs { FtMacSys } {
+    if std.os.target() is .Linux {
+        // The first line is `MemTotal: <n> kB`.
+        let n = sm_numbers(sm_read_proc("/proc/meminfo").view_of())
+        return if n.len() > 1u64 && n[1] > 0i64 { n[1].to_u64().saturating_mul(1_024u64) } else { 0u64 }
+    }
+    if std.os.target() is .Windows {
+        let status: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        status[0] = 64u8
+        return if FtMacSys.memory_status(mut status.items.slice_mut(0u64, 64u64)) != 0i32 { sm_u64(status.view_of(), 8u64) } else { 0u64 }
+    }
+    if !(std.os.target() is .MacOs) { return 0u64 }
+    let mib: Vec<i32> = [6i32, 24i32]
+    let raw: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let len: u64 = 8u64
+    if FtMacSys.sysctl(mut mib.items.slice_mut(0u64, 2u64), 2u32, mut raw.items.slice_mut(0u64, 8u64), mut len, .None, 0u64) != 0i32 { return 0u64 }
+    sm_u64(raw.view_of(), 0u64)
+}
+
+/// Active displays in the coordinates the window host uses: Cocoa's on macOS (origin bottom-left of
+/// the primary display), the virtual desktop's on Windows. Empty on Linux, where Wayland does not
+/// let programs place windows.
+priv fn sm_displays() -> Vec<ui.Rect> needs { FtMacSys } {
+    if std.os.target() is .Windows { return sm_win_displays() }
+    if !(std.os.target() is .MacOs) { return Vec.new<ui.Rect>() }
+    let ids: Vec<u32> = Vec.filled<u32>(SM_MAX_DISPLAYS, 0u32)
+    let count: u32 = 0u32
+    let out: Vec<ui.Rect> = Vec.new<ui.Rect>()
+    if FtMacSys.display_list(SM_MAX_DISPLAYS.to_u32(), mut ids.items.slice_mut(0u64, SM_MAX_DISPLAYS), mut count) != 0i32 { return out }
+    let primary_h: f64 = 0.0
+    for i in 0..std.num.min(count.to_u64(), SM_MAX_DISPLAYS) {
+        let r = FtMacSys.display_bounds(ids[i])
+        if i == 0u64 { primary_h = r.h }
+        out.push(ui.Rect { x: r.x.to_f32(), y: (primary_h - r.y - r.h).to_f32(), w: r.w.to_f32(), h: r.h.to_f32() })
+    }
+    out
+}
+
+priv fn sm_win_displays() -> Vec<ui.Rect> needs { FtMacSys } {
+    let out: Vec<ui.Rect> = Vec.new<ui.Rect>()
+    if std.os.target() is .Windows {
+        for i in 0..SM_MAX_DISPLAYS {
+            // DISPLAY_DEVICEW: size, 32-unit name at byte 4, flags at byte 324.
+            let dev: Vec<u8> = Vec.filled<u8>(840u64, 0u8)
+            dev[0] = 72u8
+            dev[1] = 3u8
+            if FtMacSys.display_device(.None, i.to_u32(), mut dev.items.slice_mut(0u64, 840u64), 0u32) == 0i32 { break }
+            let flags = sm_u32(dev.view_of(), 324u64)
+            if (flags & 1u32) == 0u32 { continue }
+            let name: Vec<u16> = Vec.new<u16>()
+            for u in 0..32u64 { name.push(dev[4u64 + u * 2u64].to_u16() | (dev[5u64 + u * 2u64].to_u16() << 8u16)) }
+            name.push(0u16)
+            // DEVMODEW: size at byte 68, position at 76, width at 172, height at 176.
+            let mode: Vec<u8> = Vec.filled<u8>(220u64, 0u8)
+            mode[68] = 220u8
+            if FtMacSys.display_mode(name.view_of(), 0xFFFF_FFFF, mut mode.items.slice_mut(0u64, 220u64)) == 0i32 { continue }
+            let b = mode.view_of()
+            let x = sm_i32(b, 76u64)
+            let y = sm_i32(b, 80u64)
+            let dpi: u32 = 96u32
+            let dpi_y: u32 = 96u32
+            let monitor = FtMacSys.monitor_at(sm_u32(b, 76u64).to_u64() | (sm_u32(b, 80u64).to_u64() << 32u64), 2u32)
+            if monitor != 0u64 { let _ = FtMacSys.monitor_dpi(monitor, 0i32, mut dpi, mut dpi_y) }
+            let scale = std.num.max(dpi, 48u32).to_f32() / 96.0
+            // The host keeps each display's real corner and scales only its size.
+            let screen = ui.Rect { x: x.to_f32(), y: y.to_f32(), w: sm_u32(b, 172u64).to_f32() / scale, h: sm_u32(b, 176u64).to_f32() / scale }
+            out.push(screen)
+            // The primary display comes first.
+            if (flags & 4u32) != 0u32 && out.len() > 1u64 {
+                let last = out.len() - 1u64
+                out[last] = out[0]
+                out[0] = screen
+            }
+        }
+    }
+    out
+}
+
+/// Index of the display holding the centre of a window, or the first one.
+priv fn sm_display_of(displays: [ui.Rect], cx: f32, cy: f32) -> u64 {
+    for i in 0..displays.len() {
+        let d = displays[i]
+        if cx >= d.x && cx < d.x + d.w && cy >= d.y && cy < d.y + d.h { return i }
+    }
+    0u64
+}
+
+/// Origin that keeps a window's relative place when it moves from one display to another.
+priv fn sm_move_origin(from: ui.Rect, to: ui.Rect, x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    let fx = if from.w > w { (x - from.x) / (from.w - w) } else { 0.5 }
+    let fy = if from.h > h { (y - from.y) / (from.h - h) } else { 0.5 }
+    let free_w = std.f32.max(0.0, to.w - w)
+    let free_h = std.f32.max(0.0, to.h - h)
+    (to.x + free_w * std.f32.max(0.0, std.f32.min(1.0, fx)), to.y + free_h * std.f32.max(0.0, std.f32.min(1.0, fy)))
+}
+
+/// Seconds east of UTC at `secs` (on Windows: now).
+priv fn sm_tz_offset(secs: i64) -> i64 needs { FtMacSys } {
+    if std.os.target() is .Windows {
+        let zone: Vec<u8> = Vec.filled<u8>(172u64, 0u8)
+        let season = FtMacSys.time_zone(mut zone.items.slice_mut(0u64, 172u64))
+        if season > 2u32 { return 0i64 }
+        let extra = if season == 2u32 { sm_i32(zone.view_of(), 168u64) } else if season == 1u32 { sm_i32(zone.view_of(), 84u64) } else { 0i32 }
+        return -(sm_i32(zone.view_of(), 0u64) + extra).to_i64() * 60i64
+    }
+    if !(std.os.target() is .Linux | .MacOs) { return 0i64 }
+    // `tm_gmtoff` sits at byte 40 of `struct tm` on both systems.
+    let tm: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    if FtMacSys.localtime([secs], mut tm.items.slice_mut(0u64, 64u64)) == 0u64 { return 0i64 }
+    let low = sm_u32(tm.view_of(), 40u64)
+    if low >= 0x8000_0000 { -((0xFFFF_FFFF - low).to_i64() + 1i64) } else { low.to_i64() }
+}
+
+/// Lets only the owner open a folder (0o700) or file (0o600). Windows profile folders already do.
+priv fn sm_make_private(path: str, mode: u32) needs { FtMacSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = FtMacSys.chmod(sm_c_path(path).view_of(), mode)
+}
+
+priv fn sm_objc(to: u64, message: str, a: u64) -> u64 needs { FtMacSys } {
+    if !(std.os.target() is .MacOs) || to == 0u64 { return 0u64 }
+    FtMacSys.objc_send(to, FtMacSys.objc_selector(sm_c_path(message).view_of()), a)
+}
+
+/// Makes the front window fill the screen, or puts it back. `false` where the system has no such call.
+/// `by_title` is a double click on the top bar: macOS lets people choose what that does.
+priv fn sm_expand_window(host: u64, by_title: bool) -> bool needs { FtMacSys } {
+    if std.os.target() is .Windows {
+        let window = FtMacSys.window_of(host)
+        if window == 0u64 { return false }
+        let _ = FtMacSys.show_window(window, if FtMacSys.is_zoomed(window) != 0i32 { 9i32 } else { 3i32 })
+        return true
+    }
+    if !(std.os.target() is .MacOs) { return false }
+    let shared = sm_objc(FtMacSys.objc_class(sm_c_path("NSApplication").view_of()), "sharedApplication", 0u64)
+    let window = sm_objc(shared, "keyWindow", 0u64)
+    // Pressed by a screen reader or another tool, the app may not be in front.
+    if window == 0u64 { window = sm_objc(sm_objc(shared, "orderedWindows", 0u64), "firstObject", 0u64) }
+    if window == 0u64 { return true }
+    let action = "performZoom:"
+    if by_title {
+        let text_class = FtMacSys.objc_class(sm_c_path("NSString").view_of())
+        let settings = sm_objc(FtMacSys.objc_class(sm_c_path("NSUserDefaults").view_of()), "standardUserDefaults", 0u64)
+        // A registered name doubles as a C string that stays valid.
+        let key = sm_objc(text_class, "stringWithUTF8String:", FtMacSys.objc_selector_text(FtMacSys.objc_selector(sm_c_path("AppleActionOnDoubleClick").view_of())))
+        let chosen = sm_objc(settings, "stringForKey:", key)
+        let small = sm_objc(text_class, "stringWithUTF8String:", FtMacSys.objc_selector_text(FtMacSys.objc_selector(sm_c_path("Minimize").view_of())))
+        let nothing = sm_objc(text_class, "stringWithUTF8String:", FtMacSys.objc_selector_text(FtMacSys.objc_selector(sm_c_path("None").view_of())))
+        if chosen != 0u64 {
+            if (sm_objc(chosen, "isEqualToString:", small) & 1u64) != 0u64 { action = "performMiniaturize:" }
+            if (sm_objc(chosen, "isEqualToString:", nothing) & 1u64) != 0u64 { return true }
+        }
+    }
+    let _ = sm_objc(window, action, 0u64)
+    true
+}
+
+/// macOS slows down an app whose windows are covered. Agents go on working there, so their state,
+/// notifications and answers to other tools must not wait. The computer itself may still sleep.
+priv fn sm_stay_awake() needs { FtMacSys } {
+    if !(std.os.target() is .MacOs) { return }
+    let info = FtMacSys.objc_send(FtMacSys.objc_class(sm_c_path("NSProcessInfo").view_of()), FtMacSys.objc_selector(sm_c_path("processInfo").view_of()), 0u64)
+    let why = FtMacSys.objc_send_text(FtMacSys.objc_class(sm_c_path("NSString").view_of()), FtMacSys.objc_selector(sm_c_path("stringWithUTF8String:").view_of()), sm_c_path("Terminal sessions are running").view_of())
+    if info == 0u64 || why == 0u64 { return }
+    // NSActivityUserInitiatedAllowingIdleSystemSleep; it lasts until the app ends.
+    let held = FtMacSys.objc_send_two(info, FtMacSys.objc_selector(sm_c_path("beginActivityWithOptions:reason:").view_of()), 0x00EF_FFFFu64, why)
+    if held != 0u64 { let _ = FtMacSys.objc_send(held, FtMacSys.objc_selector(sm_c_path("retain").view_of()), 0u64) }
+}

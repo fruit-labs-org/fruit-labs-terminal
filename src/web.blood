@@ -1,0 +1,607 @@
+/// Web page reader and DOM inspector (`namespace fruit`).
+///
+/// `fruit-terminal read <url>` prints the main text of a page. `fruit-terminal dom <url> [selector]`
+/// prints its element tree. Both parse the HTML the server sends and run no scripts, unless
+/// `--live` loads the page in the browser engine first.
+namespace fruit
+
+priv const WB_MAX_BYTES: u64 = 8_388_608u64
+priv const WB_MAX_NODES: u64 = 150_000u64
+priv const WB_MAX_DEPTH: u64 = 256u64
+priv const WB_MAX_LINES: u64 = 4_000u64
+priv const WB_MAX_TOOL_TEXT: u64 = 60_000u64
+priv const WB_VOID: [str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+priv const WB_RAW: [str; 5] = ["script", "style", "textarea", "title", "noscript"]
+priv const WB_SKIP: [str; 14] = ["script", "style", "noscript", "template", "svg", "nav", "footer", "aside", "iframe", "button", "select", "input", "textarea", "head"]
+priv const WB_BLOCK: [str; 27] = ["address", "article", "blockquote", "dd", "div", "dl", "dt", "fieldset", "figcaption", "figure", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "ol", "p", "pre", "section", "table", "ul"]
+
+/// One element, or a run of text when `tag` is empty. Node 0 is the document.
+priv struct WbNode {
+    tag: str = "",
+    text: str = "",
+    attrs: Vec<(str, str)> = [],
+    parent: u64 = 0u64,
+    kids: Vec<u64> = [],
+}
+
+priv fn wb_decode(s: str, from: u64, to: u64) -> str {
+    let part: str = s[from..to].clone()
+    html.decode_entities(part)
+}
+
+priv fn wb_lower(s: str, from: u64, to: u64) -> str {
+    let part: str = s[from..to].clone()
+    std.text.ascii_lower_str(part)
+}
+
+priv fn wb_find(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn wb_in(list: [str], tag: str) -> bool {
+    for i in 0..list.len() { if list[i] == tag { return true } }
+    false
+}
+
+/// A safe absolute `http` or `https` address. Characters a shell could act on are percent-encoded.
+priv fn wb_clean_url(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 4096u64 { return .None }
+    let lower = std.text.ascii_lower_str(t)
+    let full: str = if lower.starts_with("http://") || lower.starts_with("https://") {
+        t.clone()
+    } else if t.contains("://") || lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("file:") {
+        return .None
+    } else if lower.starts_with("localhost") || lower.starts_with("127.") {
+        "http://${t}"
+    } else {
+        "https://${t}"
+    }
+    if wb_host(full).is_empty() { return .None }
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..full.len() {
+        let b = full.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 { return .None }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || std.text.find_byte_in("-._~:/?#[]@&*+,;=%()!", 0u64, 21u64, b) < 21u64
+        if plain && b != '(' && b != ')' && b != '!' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn wb_host(url: str) -> str {
+    let at = wb_find(url, "://").unwrap_or(0u64) + 3u64
+    if at > url.len() { return "" }
+    let end = at
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1u64 }
+    let host = url[at..end]
+    if host.contains(" ") || host.contains("@") { return "" }
+    host.clone()
+}
+
+/// Resolves a link found on `base`.
+priv fn wb_join(base: str, link: str) -> str {
+    let t = link.trim()
+    if t.contains("://") || t.starts_with("mailto:") || t.starts_with("tel:") { return t.clone() }
+    let scheme: str = if base.starts_with("https") { "https" } else { "http" }
+    if t.starts_with("//") { return "${scheme}:${t}" }
+    let root = "${scheme}://${wb_host(base)}"
+    if t.starts_with("/") { return "${root}${t}" }
+    let end = root.len()
+    let i = root.len()
+    while i < base.len() && base.byte(i) != '?' && base.byte(i) != '#' {
+        if base.byte(i) == '/' { end = i }
+        i += 1u64
+    }
+    if t.is_empty() || t.starts_with("#") { return "${base[0u64..i]}${t}" }
+    if t.starts_with("?") { return "${base[0u64..i]}${t}" }
+    "${base[0u64..end]}/${t}"
+}
+
+/// Drops control characters, so a page cannot send escape codes to the terminal, and joins spaces.
+priv fn wb_plain(raw: str, keep_lines: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let space: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0xC2u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) < 0xA0u8 { i += 2u64; continue }
+        if keep_lines && (b == '\n' || b == '\t') {
+            out.push_str(if b == '\n' { "\n" } else { "    " })
+        } else if b <= 0x20u8 || b == 0x7Fu8 {
+            if keep_lines { if b == ' ' { out.push_byte(b) } } else { space = true }
+        } else {
+            if space { out.push_byte(' ') }
+            space = false
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    if space { out.push_byte(' ') }
+    out.into_str_lossy()
+}
+
+priv fn wb_is_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':' }
+
+priv fn wb_is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0x0Cu8 }
+
+/// Index of `</tag` at or after `from`, ignoring case, or the end.
+priv fn wb_find_close(s: str, from: u64, tag: str) -> u64 {
+    let i = from
+    loop {
+        i = std.text.find_byte_in(s, i, s.len(), '<')
+        if i + 2u64 + tag.len() > s.len() { return s.len() }
+        if s.byte(i + 1u64) == '/' && s[i + 2u64..i + 2u64 + tag.len()].eq_ignore_ascii_case(tag) { return i }
+        i += 1u64
+    }
+}
+
+priv fn wb_add(mut nodes: Vec<WbNode>, parent: u64, move node: WbNode) -> u64 {
+    let id = nodes.len()
+    node.parent = parent
+    nodes.push(move node)
+    nodes[parent].kids.push(id)
+    id
+}
+
+/// A forgiving HTML parser: unknown markup is kept as elements, broken markup never fails.
+priv fn wb_parse(s: str) -> Vec<WbNode> {
+    let nodes: Vec<WbNode> = [WbNode { tag: "#document" }]
+    let open: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n && nodes.len() < WB_MAX_NODES {
+        let top = open[open.len() - 1u64]
+        if s.byte(i) != '<' || i + 1u64 >= n || !(wb_is_name(s.byte(i + 1u64)) || s.byte(i + 1u64) == '/' || s.byte(i + 1u64) == '!' || s.byte(i + 1u64) == '?') {
+            let end = std.text.find_byte_in(s, i + 1u64, n, '<')
+            let _ = wb_add(mut nodes, top, WbNode { text: wb_decode(s, i, end) })
+            i = end
+            continue
+        }
+        if s[i..n].starts_with("<!--") {
+            i = match wb_find(s[i..n], "-->") { .Some(k) => i + k + 3u64, .None => n }
+            continue
+        }
+        if s.byte(i + 1u64) == '!' || s.byte(i + 1u64) == '?' {
+            i = std.num.min(n, std.text.find_byte_in(s, i, n, '>') + 1u64)
+            continue
+        }
+        let closing = s.byte(i + 1u64) == '/'
+        let from = if closing { i + 2u64 } else { i + 1u64 }
+        let k = from
+        while k < n && wb_is_name(s.byte(k)) { k += 1u64 }
+        let tag = wb_lower(s, from, k)
+        if closing {
+            i = std.num.min(n, std.text.find_byte_in(s, k, n, '>') + 1u64)
+            let at = open.len()
+            while at > 1u64 {
+                at -= 1u64
+                if nodes[open[at]].tag == tag { open.truncate(at); break }
+            }
+            continue
+        }
+        let node = WbNode { tag: tag.clone() }
+        let self_closed: bool = false
+        while k < n && s.byte(k) != '>' {
+            if s.byte(k) == '/' { self_closed = true; k += 1u64; continue }
+            if wb_is_space(s.byte(k)) { k += 1u64; continue }
+            self_closed = false
+            let a = k
+            while k < n && !wb_is_space(s.byte(k)) && s.byte(k) != '=' && s.byte(k) != '>' && s.byte(k) != '/' { k += 1u64 }
+            let name = wb_lower(s, a, k)
+            while k < n && wb_is_space(s.byte(k)) { k += 1u64 }
+            let value: str = ""
+            if k < n && s.byte(k) == '=' {
+                k += 1u64
+                while k < n && wb_is_space(s.byte(k)) { k += 1u64 }
+                if k < n && (s.byte(k) == '"' || s.byte(k) == '\'') {
+                    let end = std.text.find_byte_in(s, k + 1u64, n, s.byte(k))
+                    value = s[k + 1u64..end].clone()
+                    k = std.num.min(n, end + 1u64)
+                } else {
+                    let v0 = k
+                    while k < n && !wb_is_space(s.byte(k)) && s.byte(k) != '>' { k += 1u64 }
+                    value = s[v0..k].clone()
+                }
+            } else if k == a { k += 1u64 }
+            if !name.is_empty() && node.attrs.len() < 64u64 { node.attrs.push((name, html.decode_entities(value))) }
+        }
+        i = std.num.min(n, k + 1u64)
+        // Tags that end the open one of their kind.
+        let depth = open.len()
+        let cur = nodes[open[depth - 1u64]].tag.clone()
+        let implied = (cur == "p" && wb_in(WB_BLOCK, tag)) || (cur == "li" && tag == "li") || (cur == "option" && tag == "option")
+            || ((cur == "td" || cur == "th") && (tag == "td" || tag == "th" || tag == "tr")) || (cur == "tr" && tag == "tr") || ((cur == "dt" || cur == "dd") && (tag == "dt" || tag == "dd"))
+        if implied && depth > 1u64 {
+            open.truncate(depth - 1u64)
+            if tag == "tr" && open.len() > 1u64 && nodes[open[open.len() - 1u64]].tag == "tr" { open.truncate(open.len() - 1u64) }
+        }
+        let id = wb_add(mut nodes, open[open.len() - 1u64], move node)
+        if wb_in(WB_RAW, tag) {
+            let end = wb_find_close(s, i, tag)
+            if end > i {
+                let body: str = if tag == "script" || tag == "style" { s[i..end].clone() } else { wb_decode(s, i, end) }
+                let _ = wb_add(mut nodes, id, WbNode { text: body })
+            }
+            i = if end >= n { n } else { std.num.min(n, std.text.find_byte_in(s, end, n, '>') + 1u64) }
+        } else if !self_closed && !wb_in(WB_VOID, tag) && open.len() < WB_MAX_DEPTH {
+            open.push(id)
+        }
+    }
+    nodes
+}
+
+priv fn wb_attr(node: WbNode, name: str) -> Option<str> {
+    for i in 0..node.attrs.len() { if node.attrs[i].0 == name { return .Some(node.attrs[i].1.clone()) } }
+    .None
+}
+
+/// One compound selector such as `a.btn[href]`. `child` means it must be a direct child.
+@derive(Eq, Show)
+priv struct WbStep {
+    tag: str = "",
+    id: str = "",
+    classes: Vec<str> = [],
+    attrs: Vec<(str, Option<str>)> = [],
+    child: bool = false,
+}
+
+priv fn wb_unquote(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2u64 && (t.byte(0u64) == '"' || t.byte(0u64) == '\'') && t.byte(t.len() - 1u64) == t.byte(0u64) { return t[1u64..t.len() - 1u64].clone() }
+    t.clone()
+}
+
+/// Parses a comma-separated selector list, or `.None` when it uses anything unsupported.
+priv fn wb_selector(raw: str) -> Option<Vec<Vec<WbStep>>> {
+    let out: Vec<Vec<WbStep>> = Vec.new<Vec<WbStep>>()
+    for part in std.text.split(raw, ",") {
+        let steps: Vec<WbStep> = Vec.new<WbStep>()
+        let s = part.trim()
+        let i: u64 = 0u64
+        let child: bool = false
+        while i < s.len() {
+            if wb_is_space(s.byte(i)) { i += 1u64; continue }
+            if s.byte(i) == '>' {
+                if steps.len() == 0u64 || child { return .None }
+                child = true
+                i += 1u64
+                continue
+            }
+            let step = WbStep { child }
+            child = false
+            while i < s.len() && !wb_is_space(s.byte(i)) && s.byte(i) != '>' {
+                let b = s.byte(i)
+                if b == '*' { i += 1u64; continue }
+                if b == '[' {
+                    let end = std.text.find_byte_in(s, i, s.len(), ']')
+                    if end >= s.len() { return .None }
+                    let body = s[i + 1u64..end]
+                    let eq = std.text.find_byte_in(body, 0u64, body.len(), '=')
+                    let name = std.text.ascii_lower_str(body[0u64..eq].trim())
+                    if name.is_empty() { return .None }
+                    for k in 0..name.len() { if !wb_is_name(name.byte(k)) { return .None } }
+                    let value: Option<str> = if eq < body.len() { .Some(wb_unquote(body[eq + 1u64..body.len()])) } else { .None }
+                    step.attrs.push((name, value))
+                    i = end + 1u64
+                    continue
+                }
+                let from = if b == '#' || b == '.' { i + 1u64 } else { i }
+                let k = from
+                while k < s.len() && wb_is_name(s.byte(k)) && s.byte(k) != ':' { k += 1u64 }
+                if k == from { return .None }
+                let word = s[from..k].clone()
+                if b == '#' { step.id = word } else if b == '.' { step.classes.push(word) } else { step.tag = std.text.ascii_lower_str(word) }
+                i = k
+            }
+            steps.push(move step)
+        }
+        if steps.len() == 0u64 || child { return .None }
+        out.push(move steps)
+    }
+    .Some(move out)
+}
+
+priv fn wb_step_ok(node: WbNode, step: WbStep) -> bool {
+    if node.tag.is_empty() || node.tag == "#document" { return false }
+    if !step.tag.is_empty() && node.tag != step.tag { return false }
+    if !step.id.is_empty() && wb_attr(node, "id") != .Some(step.id.clone()) { return false }
+    if step.classes.len() > 0u64 {
+        let have = " ${wb_plain(wb_attr(node, "class").unwrap_or(""), false)} "
+        for i in 0..step.classes.len() { if !have.contains(" ${step.classes[i]} ") { return false } }
+    }
+    for i in 0..step.attrs.len() {
+        let .Some(got) = wb_attr(node, step.attrs[i].0) else { return false }
+        if step.attrs[i].1 is .Some(want) && want != got { return false }
+    }
+    true
+}
+
+priv fn wb_matches(nodes: [WbNode], id: u64, steps: [WbStep]) -> bool {
+    let k = steps.len() - 1u64
+    if !wb_step_ok(nodes[id], steps[k]) { return false }
+    if k == 0u64 { return true }
+    let up = nodes[id].parent
+    while up != 0u64 {
+        if wb_matches(nodes, up, steps[0u64..k]) { return true }
+        if steps[k].child { return false }
+        up = nodes[up].parent
+    }
+    false
+}
+
+priv fn wb_paint(on: bool, code: str, text: str) -> str { if on { "\x1b[${code}m${text}\x1b[0m" } else { text.clone() } }
+
+priv fn wb_tree(nodes: [WbNode], id: u64, depth: u64, color: bool, mut out: Vec<str>) {
+    if out.len() >= WB_MAX_LINES || depth > WB_MAX_DEPTH { return }
+    let pad = "  ".repeat(std.num.min(depth, 40u64))
+    if nodes[id].tag.is_empty() {
+        let t = wb_plain(nodes[id].text, false).trim().clone()
+        if !t.is_empty() { out.push("${pad}${wb_paint(color, "2", ch_truncate_utf8(t, 160u64))}") }
+        return
+    }
+    if nodes[id].tag != "#document" {
+        let line = "${pad}${wb_paint(color, "35", "<${wb_plain(nodes[id].tag, false)}")}"
+        for i in 0..nodes[id].attrs.len() {
+            let name = wb_plain(nodes[id].attrs[i].0, false)
+            let value = ch_truncate_utf8(wb_plain(nodes[id].attrs[i].1, false), 120u64)
+            line = "${line} ${wb_paint(color, "33", name)}"
+            if !value.is_empty() { line = "${line}=${wb_paint(color, "32", "\"${value}\"")}" }
+        }
+        out.push("${line}${wb_paint(color, "35", ">")}")
+    }
+    let below = if nodes[id].tag == "#document" { depth } else { depth + 1u64 }
+    for i in 0..nodes[id].kids.len() { wb_tree(nodes, nodes[id].kids[i], below, color, mut out) }
+}
+
+priv fn wb_dom(nodes: [WbNode], selector: str, color: bool) -> (bool, str) {
+    let out: Vec<str> = Vec.new<str>()
+    if selector.trim().is_empty() {
+        wb_tree(nodes, 0u64, 0u64, color, mut out)
+    } else {
+        let .Some(groups) = wb_selector(selector) else { return (false, "That selector is not supported. Use tag, #id, .class, [attr=value], spaces and >.") }
+        let hits: u64 = 0u64
+        for id in 1u64..nodes.len() {
+            let hit: bool = false
+            for g in 0..groups.len() { if wb_matches(nodes, id, groups[g].view_of()) { hit = true } }
+            if !hit { continue }
+            hits += 1u64
+            wb_tree(nodes, id, 0u64, color, mut out)
+        }
+        out.push("")
+        out.push(if hits == 1u64 { "1 match" } else { "${hits} matches" })
+    }
+    if out.len() >= WB_MAX_LINES { out.push("Cut after ${WB_MAX_LINES} lines. Use a selector to narrow it down.") }
+    (true, std.text.join(out, "\n"))
+}
+
+priv struct WbReader {
+    lines: Vec<str>,
+    line: std.bytes.Bytes,
+    used: u64 = 0u64,
+    width: u64 = 80u64,
+    indent: u64 = 0u64,
+    space: bool = false,
+    style: str = "",
+    color: bool = false,
+    base: str = "",
+    links: Vec<str> = [],
+    /// Set once a real paragraph was printed: menus before it are left out.
+    started: bool = false,
+}
+
+priv fn wb_flush(mut r: WbReader) {
+    if r.used == 0u64 { return }
+    let done = std.mem.replace(mut r.line, std.bytes.Bytes.new())
+    let tail: str = if r.style.is_empty() { "" } else { "\x1b[0m" }
+    r.lines.push("${done.into_str_lossy()}${tail}")
+    r.used = 0u64
+    r.space = false
+}
+
+priv fn wb_gap(mut r: WbReader) {
+    wb_flush(mut r)
+    if r.lines.len() > 0u64 && !r.lines[r.lines.len() - 1u64].is_empty() { r.lines.push("") }
+}
+
+priv fn wb_word(mut r: WbReader, word: str) {
+    let w = std.text.str_width(word)
+    if r.used > 0u64 && r.used + w + (if r.space { 1u64 } else { 0u64 }) > r.width { wb_flush(mut r) }
+    if r.used == 0u64 {
+        r.line.push_str(" ".repeat(r.indent))
+        r.used = r.indent
+        if !r.style.is_empty() { r.line.push_str("\x1b[${r.style}m") }
+    } else if r.space {
+        r.line.push_byte(' ')
+        r.used += 1u64
+    }
+    r.line.push_str(word)
+    r.used += w
+    r.space = false
+}
+
+priv fn wb_words(mut r: WbReader, text: str) {
+    let t = wb_plain(text, false)
+    let from: u64 = 0u64
+    for i in 0..t.len() + 1u64 {
+        if i < t.len() && t.byte(i) != ' ' { continue }
+        if i > from { wb_word(mut r, t[from..i]) }
+        if i < t.len() { r.space = r.used > 0u64 }
+        from = i + 1u64
+    }
+}
+
+priv fn wb_read(nodes: [WbNode], id: u64, depth: u64, mut r: WbReader) {
+    if depth > WB_MAX_DEPTH || r.lines.len() > WB_MAX_LINES { return }
+    let tag = nodes[id].tag.clone()
+    if tag.is_empty() { wb_words(mut r, nodes[id].text); return }
+    if wb_in(WB_SKIP, tag) || wb_attr(nodes[id], "hidden") is .Some(_) || wb_attr(nodes[id], "aria-hidden") == .Some("true") { return }
+    if wb_attr(nodes[id], "role") == .Some("navigation") { return }
+    if (tag == "ul" || tag == "ol") && !r.started && nodes[id].kids.len() >= 8u64 && wb_only_links(nodes, id, 0u64) { return }
+    if tag == "p" { r.started = true }
+    if tag == "br" { wb_flush(mut r); return }
+    if tag == "hr" { wb_gap(mut r); return }
+    if tag == "img" {
+        let alt = wb_attr(nodes[id], "alt").unwrap_or("")
+        if !alt.trim().is_empty() { wb_words(mut r, "[Image: ${alt}]") }
+        return
+    }
+    if tag == "pre" {
+        wb_gap(mut r)
+        let body = std.bytes.Bytes.new()
+        wb_raw_text(nodes, id, depth, mut body)
+        for line in std.text.lines(wb_plain(body.into_str_lossy(), true)) { r.lines.push("    ${wb_paint(r.color, "36", line)}") }
+        r.lines.push("")
+        return
+    }
+    let heading = tag.len() == 2u64 && tag.byte(0u64) == 'h' && tag.byte(1u64) >= '1' && tag.byte(1u64) <= '6'
+    let item = tag == "li"
+    let block = wb_in(WB_BLOCK, tag) || tag == "tr"
+    let old_style = r.style.clone()
+    if heading || tag == "p" || tag == "ul" || tag == "ol" || tag == "table" || tag == "blockquote" { wb_gap(mut r) } else if block { wb_flush(mut r) }
+    if heading {
+        if r.color { r.style = "1" } else { wb_word(mut r, "#".repeat((tag.byte(1u64) - '0').to_u64())); r.space = true }
+    }
+    if item { wb_word(mut r, "-"); r.space = true; r.indent += 2u64 }
+    if tag == "blockquote" { r.indent += 2u64 }
+    if (tag == "td" || tag == "th") && r.used > 0u64 { r.space = true; wb_word(mut r, "|"); r.space = true }
+    let before = (r.used, r.lines.len())
+    for i in 0..nodes[id].kids.len() { wb_read(nodes, nodes[id].kids[i], depth + 1u64, mut r) }
+    if tag == "a" && (r.used, r.lines.len()) != before && wb_attr(nodes[id], "href") is .Some(href) {
+        let clean = wb_plain(href, false)
+        if !clean.trim().is_empty() && !clean.starts_with("#") && !clean.starts_with("javascript:") && r.links.len() < 500u64 {
+            r.links.push(wb_join(r.base, clean))
+            let mark = "[${r.links.len()}]"
+            let keep = r.space
+            r.space = false
+            wb_word(mut r, mark)
+            r.space = keep
+        }
+    }
+    if block { wb_flush(mut r) }
+    if item || tag == "blockquote" { r.indent -= 2u64 }
+    r.style = old_style
+    if heading || tag == "p" || tag == "ul" || tag == "ol" || tag == "table" || tag == "blockquote" { wb_gap(mut r) }
+}
+
+/// Whether every word inside sits in a link: a menu, not text.
+priv fn wb_only_links(nodes: [WbNode], id: u64, depth: u64) -> bool {
+    if depth > WB_MAX_DEPTH || nodes[id].tag == "a" { return true }
+    if nodes[id].tag.is_empty() { return wb_plain(nodes[id].text, false).trim().is_empty() }
+    for i in 0..nodes[id].kids.len() { if !wb_only_links(nodes, nodes[id].kids[i], depth + 1u64) { return false } }
+    true
+}
+
+priv fn wb_raw_text(nodes: [WbNode], id: u64, depth: u64, mut out: std.bytes.Bytes) {
+    if depth > WB_MAX_DEPTH { return }
+    if nodes[id].tag.is_empty() { out.push_str(nodes[id].text) }
+    if nodes[id].tag == "br" { out.push_byte('\n') }
+    for i in 0..nodes[id].kids.len() { wb_raw_text(nodes, nodes[id].kids[i], depth + 1u64, mut out) }
+}
+
+/// The page as readable text: its title, the main part, then the links by number.
+priv fn wb_article(nodes: [WbNode], url: str, width: u64, color: bool) -> str {
+    let root: u64 = 0u64
+    let best: u64 = 0u64
+    let title: str = ""
+    for id in 1u64..nodes.len() {
+        if nodes[id].tag == "title" && title.is_empty() && nodes[id].kids.len() > 0u64 { title = wb_plain(nodes[nodes[id].kids[0]].text, false).trim().clone() }
+        if nodes[id].tag != "main" && nodes[id].tag != "article" && wb_attr(nodes[id], "role") != .Some("main") { continue }
+        let body = std.bytes.Bytes.new()
+        wb_raw_text(nodes, id, 0u64, mut body)
+        if body.len() > best && body.len() > 200u64 { best = body.len(); root = id }
+    }
+    let r = WbReader { lines: Vec.new<str>(), line: std.bytes.Bytes.new(), width: std.num.max(20u64, std.num.min(width, 100u64)), color, base: url.clone() }
+    if !title.is_empty() { r.lines.push(wb_paint(color, "1;4", title)) }
+    r.lines.push(wb_paint(color, "2", url))
+    r.lines.push("")
+    wb_read(nodes, root, 0u64, mut r)
+    wb_gap(mut r)
+    if r.links.len() > 0u64 {
+        r.lines.push(wb_paint(color, "1", "Links"))
+        for i in 0..r.links.len() { r.lines.push("[${i + 1u64}] ${wb_paint(color, "34", r.links[i])}") }
+    }
+    std.text.join(r.lines, "\n")
+}
+
+/// Fetches a page, following up to five redirects. The message says what went wrong.
+priv fn wb_fetch(start: str, allow_private: bool) -> std.Result<(str, str), str> needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let url = start.clone()
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: allow_private }) } {
+        for _ in 0..6u64 {
+            let options = http.RequestOptions {
+                headers: [("Accept", "text/html,application/xhtml+xml,*/*;q=0.5"), ("User-Agent", "FruitTerminal/${VERSION_TRIPLE}")],
+                max_response_bytes: .Some(WB_MAX_BYTES),
+            }
+            let next: str = ""
+            let page: Option<str> = try {
+                let res = http.Client.get(url, options)?
+                if res.status >= 300u16 && res.status < 400u16 && res.header("location") is .Some(to) {
+                    next = wb_join(url, to)
+                    .None
+                } else if res.status >= 400u16 {
+                    return .Err("The server answered ${res.status}.")
+                } else {
+                    let kind = std.text.ascii_lower_str(res.header("content-type").unwrap_or("text/html"))
+                    if !kind.contains("html") && !kind.contains("text") && !kind.contains("xml") && !kind.contains("json") { return .Err("This is not a text page (${wb_plain(kind, false)}).") }
+                    .Some(std.text.from_utf8_lossy(res.body.view_of()))
+                }
+            } catch {
+                err => return .Err(dm_format_client_error(move err)),
+            }
+            if page is .Some(text) { return .Ok((url, text)) }
+            let .Some(clean) = wb_clean_url(next) else { return .Err("The page redirects to an address that is not allowed.") }
+            url = clean
+        }
+    }
+    .Err("The page redirects too many times.")
+}
+
+/// The answer for an AI tool: plain text, cut to a size a model can use.
+priv fn wb_fetch_text(url: str, inspect: bool, selector: str, allow_private: bool) -> (bool, str) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match wb_fetch(url, allow_private) {
+        .Err(why) => (false, why),
+        .Ok((from, body)) => {
+            let nodes = wb_parse(body)
+            let (ok, text): (bool, str) = if inspect { wb_dom(nodes.view_of(), selector, false) } else { (true, wb_article(nodes.view_of(), from, 100u64, false)) }
+            if text.len() > WB_MAX_TOOL_TEXT { (ok, "${ch_truncate_utf8(text, WB_MAX_TOOL_TEXT)}\n[Cut: the page is longer.]") } else { (ok, text) }
+        }
+    }
+}
+
+/// `fruit-terminal read <url> [--live]` and `fruit-terminal dom <url> [selector] [--live]`.
+priv fn wb_main(words: [str]) -> u8 needs { BtConsoleHost, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup } {
+    let inspect = words[0] == "dom"
+    let live: bool = false
+    let args: Vec<str> = Vec.new<str>()
+    for i in 1u64..words.len() { if words[i] == "--live" { live = true } else { args.push(words[i].clone()) } }
+    if args.len() == 0u64 || args.len() > (if inspect { 2u64 } else { 1u64 }) || args[0].starts_with("-") {
+        bt_write_fatal_stderr(if inspect { "usage: fruit-terminal dom <url> [selector] [--live]\n" } else { "usage: fruit-terminal read <url> [--live]\n" })
+        return 2u8
+    }
+    let .Some(url) = wb_clean_url(args[0]) else {
+        bt_write_fatal_stderr("fruit-terminal: that is not a web address\n")
+        return 2u8
+    }
+    let got = if live { br_live_dom(url) } else { wb_fetch(url, true) }
+    match got {
+        .Err(why) => {
+            bt_write_fatal_stderr("fruit-terminal: ${why}\n")
+            1u8
+        }
+        .Ok((from, body)) => {
+            let tty = std.sys.Stdio.is_tty(1i32)
+            let color = tty && std.sys.Env.var("NO_COLOR") is .None
+            let nodes = wb_parse(body)
+            let (ok, text): (bool, str) = if inspect { wb_dom(nodes.view_of(), if args.len() > 1u64 { args[1].clone() } else { "" }, color) } else { (true, wb_article(nodes.view_of(), from, 96u64, color)) }
+            if !ok { bt_write_fatal_stderr("fruit-terminal: ${text}\n"); return 2u8 }
+            if dm_write_stdout("${text}\n") { 0u8 } else { 1u8 }
+        }
+    }
+}

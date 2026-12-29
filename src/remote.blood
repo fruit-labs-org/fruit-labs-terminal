@@ -1,0 +1,280 @@
+/// Remote access (`namespace fruit`): the parts that need no app state.
+///
+/// A small HTTP server shows your sessions in a browser on your own network. It is off until you
+/// turn it on. Every request except the empty page itself must carry a 128-bit key in the
+/// `Authorization` header. No cookies are used, so another web site open in the same browser
+/// cannot make requests in your name. The key travels in the link after `#`, which browsers never
+/// send to a server. Traffic is plain HTTP: use it on a network you trust, or keep it to this
+/// computer and connect through SSH or a VPN.
+namespace fruit
+
+priv const RM_MAX_HEAD: u64 = 16_384u64
+priv const RM_MAX_BODY: u64 = 262_144u64
+priv const RM_MAX_PEERS: u64 = 48u64
+priv const RM_PEER_TTL_NS: u64 = 10_000_000_000u64
+priv const RM_FRAME_NS: u64 = 33_000_000u64
+priv const RM_LIST_NS: u64 = 1_000_000_000u64
+priv const RM_BEAT_NS: u64 = 10_000_000_000u64
+priv const RM_DEFAULT_PORT: u64 = 7420u64
+priv const RM_KEY_CHARS: str = "abcdefghijkmnpqrstuvwxyz23456789"
+
+priv struct RmPeer {
+    fd: std.os.Fd,
+    input: std.bytes.Bytes,
+    output: std.bytes.Bytes,
+    sent: u64 = 0u64,
+    since_ns: u64 = 0u64,
+    stream: bool = false,
+    session: str = "",
+    seen_ns: u64 = 0u64,
+    frame_ns: u64 = 0u64,
+    list_ns: u64 = 0u64,
+    beat_ns: u64 = 0u64,
+    head: str = "",
+    list: str = "",
+    rows: Vec<str> = [],
+}
+
+priv struct RmServer {
+    listener: Option<std.os.Fd> = .None,
+    peers: Vec<RmPeer> = [],
+    key: str = "",
+    port: u64 = 0u64,
+    lan: bool = false,
+    link: str = "",
+    error: str = "",
+    watching: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+priv struct RmRequest {
+    method: str = "",
+    path: str = "",
+    key: str = "",
+    body: str = "",
+}
+
+@derive(Eq, Show)
+priv enum RmParse { More, Bad, Ready(RmRequest) }
+
+priv fn rm_mode_str(m: FtMcpMode) -> str { match m { .Off => "off", .Read => "view", .Control => "control" } }
+
+priv fn rm_parse_mode(raw: str) -> Option<FtMcpMode> {
+    let t = raw.trim()
+    if t.eq_ignore_ascii_case("off") { return .Some(.Off) }
+    if t.eq_ignore_ascii_case("view") { return .Some(.Read) }
+    if t.eq_ignore_ascii_case("control") { return .Some(.Control) }
+    .None
+}
+
+/// Turns random bytes into a key that is easy to type and safe in a URL.
+priv fn rm_key_of(random: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..random.len() { out.push_byte(RM_KEY_CHARS.byte((random[i] & 31u8).to_u64())) }
+    out.into_str_lossy()
+}
+
+/// Compares without stopping at the first difference. An empty key never matches.
+priv fn rm_key_ok(want: str, got: str) -> bool {
+    if want.len() < 20u64 || want.len() != got.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..want.len() { diff = diff | (want.byte(i) ^ got.byte(i)) }
+    diff == 0u8
+}
+
+priv fn rm_find_head_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4u64 { return .None }
+    for i in 0..raw.len() - 3u64 {
+        if raw[i] == '\r' && raw[i + 1u64] == '\n' && raw[i + 2u64] == '\r' && raw[i + 3u64] == '\n' { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads one HTTP/1.1 request. Anything unusual is refused, never guessed at.
+priv fn rm_parse(raw: [u8]) -> RmParse {
+    let .Some(end) = rm_find_head_end(raw) else { return if raw.len() > RM_MAX_HEAD { .Bad } else { .More } }
+    if end > RM_MAX_HEAD { return .Bad }
+    let head = std.text.from_utf8_lossy(raw[0u64..end])
+    let lines = std.text.split(head, "\r\n")
+    let first = std.text.split(lines[0], " ")
+    if first.len() != 3u64 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad }
+    let req = RmRequest { method: first[0].clone(), path: first[1].clone() }
+    let size: Option<u64> = .None
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let colon = std.text.find_byte_in(line, 0u64, line.len(), ':')
+        if colon >= line.len() { return .Bad }
+        let name = line[0u64..colon]
+        let value = line[colon + 1u64..line.len()].trim()
+        if name.eq_ignore_ascii_case("transfer-encoding") { return .Bad }
+        if name.eq_ignore_ascii_case("content-length") {
+            if size is .Some(_) || value.is_empty() || value.len() > 7u64 { return .Bad }
+            let n: u64 = 0u64
+            for k in 0..value.len() {
+                let b = value.byte(k)
+                if b < '0' || b > '9' { return .Bad }
+                n = n * 10u64 + (b - '0').to_u64()
+            }
+            size = .Some(n)
+        }
+        if name.eq_ignore_ascii_case("authorization") && value.starts_with("Bearer ") { req.key = value[7u64..value.len()].trim().clone() }
+    }
+    let want = size.unwrap_or(0u64)
+    if want > RM_MAX_BODY { return .Bad }
+    let from = end + 4u64
+    if raw.len() < from + want { return .More }
+    req.body = std.text.from_utf8_lossy(raw[from..from + want])
+    .Ready(move req)
+}
+
+priv fn rm_reply(status: str, kind: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${kind}\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv const RM_STREAM_HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+
+/// `s` from `/api/stream?s=1.2`. Session ids are digits and one dot.
+priv fn rm_stream_session(path: str) -> Option<str> {
+    if path == "/api/stream" { return .Some("") }
+    if !path.starts_with("/api/stream?s=") { return .None }
+    let id = path["/api/stream?s=".len()..path.len()]
+    if id.len() > 40u64 { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b != '.' && (b < '0' || b > '9') { return .None }
+    }
+    .Some(id.clone())
+}
+
+/// Prefers the usual home and office ranges, so a VPN or virtual adapter is not offered first.
+priv fn rm_pick_address(addrs: [u32]) -> Option<u32> {
+    let best: Option<u32> = .None
+    let score: u32 = 0u32
+    for i in 0..addrs.len() {
+        let a = addrs[i]
+        let top = a >> 24u32
+        if top == 127u32 || (a >> 16u32) == 0xA9FE { continue }
+        let s: u32 = if (a >> 16u32) == 0xC0A8 { 4u32 } else if top == 10u32 { 3u32 } else if (a >> 20u32) == 0xAC1 { 2u32 } else { 1u32 }
+        if s > score { score = s; best = .Some(a) }
+    }
+    best
+}
+
+priv fn rm_ip_text(a: u32) -> str { "${a >> 24u32}.${(a >> 16u32) & 255u32}.${(a >> 8u32) & 255u32}.${a & 255u32}" }
+
+priv fn rm_link(ip: u32, port: u64, key: str) -> str { "http://${rm_ip_text(ip)}:${port}/#k=${key}" }
+
+priv fn rm_color(term: vt.Terminal, ansi: [vt.Rgb; 16], c: ui.tokens.PackedColor) -> i64 {
+    let (tag, rgb) = bt_insp_unpack_color(c)
+    match bt_insp_resolve_swatch(term, ansi, tag, rgb) {
+        .Some(v) => (v.r.to_i64() << 16i64) | (v.g.to_i64() << 8i64) | v.b.to_i64(),
+        .None => -1i64,
+    }
+}
+
+priv fn rm_flags(st: vt.Style) -> u64 {
+    let f: u64 = 0u64
+    if st.has_attr(vt.ATTR_BOLD) { f |= 1u64 }
+    if st.has_attr(vt.ATTR_ITALIC) { f |= 2u64 }
+    if !(st.underline is .None) { f |= 4u64 }
+    if st.has_attr(vt.ATTR_DIM) { f |= 8u64 }
+    if st.has_attr(vt.ATTR_STRIKE) { f |= 16u64 }
+    if st.has_attr(vt.ATTR_REVERSE) { f |= 32u64 }
+    f
+}
+
+/// Joined letters (as in Tamil) keep their text elsewhere, so their own code is not looked at.
+priv fn rm_is_blank(cell: vt.Cell) -> bool { cell.tag_bits() != vt.TAG_GRAPHEME && cell.codepoint() <= 32u32 }
+
+/// One screen row as JSON runs: `[text, foreground, background, flags]`, `-1` for theme colours.
+/// Bit 64 marks a character two cells wide. Hidden text (typed passwords) is sent as spaces.
+priv fn rm_row(term: vt.Terminal, ansi: [vt.Rgb; 16], row: u64, cols: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let text = std.bytes.Bytes.new()
+    let fg: i64 = -1i64
+    let bg: i64 = -1i64
+    let flags: u64 = 0u64
+    let wrote: bool = false
+    // Trailing plain blanks are left out.
+    let last = cols
+    while last > 0u64 && rm_is_blank(term.cell(row, last - 1u64)) && term.style_at(row, last - 1u64).is_default() { last -= 1u64 }
+    for col in 0..last + 1u64 {
+        let nfg: i64 = -1i64
+        let nbg: i64 = -1i64
+        let nfl: u64 = 0u64
+        let glyph: str = ""
+        if col < last {
+            let cell = term.cell(row, col)
+            let w = cell.width()
+            if w is .WideTail { continue }
+            let st = term.style_at(row, col)
+            nfg = rm_color(term, ansi, st.fg)
+            nbg = rm_color(term, ansi, st.bg)
+            nfl = rm_flags(st) | (if w is .Wide { 64u64 } else { 0u64 })
+            glyph = if rm_is_blank(cell) || st.has_attr(vt.ATTR_HIDDEN) {
+                " "
+            } else if cell.tag_bits() == vt.TAG_GRAPHEME {
+                term.grapheme_at(row, col)
+            } else {
+                let b = std.bytes.Bytes.new()
+                let _ = b.push_scalar(cell.codepoint())
+                b.into_str_lossy()
+            }
+        }
+        let split = col == last || nfg != fg || nbg != bg || nfl != flags || (flags & 64u64) != 0u64
+        if split && text.len() > 0u64 {
+            if wrote { out.push_str(",") }
+            out.push_str("[")
+            std.json.push_str(mut out, std.text.from_utf8_lossy(text.view_of()))
+            out.push_str(",${fg},${bg},${flags}]")
+            wrote = true
+            text = std.bytes.Bytes.new()
+        }
+        fg = nfg
+        bg = nbg
+        flags = nfl
+        text.push_str(glyph)
+    }
+    out.push_str("]")
+    out.into_str_lossy()
+}
+
+priv fn rm_hex(c: vt.Rgb) -> str {
+    let d = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    out.push_str("#")
+    for v in [c.r, c.g, c.b] {
+        out.push_byte(d.byte((v >> 4u8).to_u64()))
+        out.push_byte(d.byte((v & 15u8).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+/// The next frame for a viewer, holding only rows that changed since its last one.
+priv fn rm_frame(mut peer: RmPeer, term: vt.Terminal, theme: ui.terminal.Theme) -> Option<str> {
+    let size = term.size()
+    let cur = term.cursor()
+    let modes = term.modes()
+    let head = "\"s\":\"${peer.session}\",\"rows\":${size.rows},\"cols\":${size.cols},\"cur\":[${cur.row},${cur.col},${if cur.visible { 1u64 } else { 0u64 }}],\"app\":${modes.app_cursor},\"alt\":${term.is_alt_screen()},\"fg\":\"${rm_hex(theme.fg)}\",\"bg\":\"${rm_hex(theme.bg)}\""
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"t\":\"screen\",${head},\"lines\":{")
+    if peer.rows.len() != size.rows {
+        peer.rows = Vec.new<str>()
+        for _ in 0..size.rows { peer.rows.push("") }
+    }
+    let changed: bool = false
+    for r in 0..size.rows {
+        let row = rm_row(term, theme.ansi, r, size.cols)
+        if row == peer.rows[r] { continue }
+        if changed { out.push_str(",") }
+        out.push_str("\"${r}\":")
+        out.push_str(row)
+        peer.rows[r] = row
+        changed = true
+    }
+    if !changed && head == peer.head { return .None }
+    peer.head = head
+    out.push_str("}}\n")
+    .Some(out.into_str_lossy())
+}

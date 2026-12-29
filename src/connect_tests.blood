@@ -1,0 +1,131 @@
+namespace fruit
+
+test "server addresses: what people type, and nothing ssh or a shell could misread" {
+    assert cn_server("me@box") == .Some(CnServer { target: "me@box" })
+    assert cn_server(" ssh -p 2222 me@10.0.0.4 ") == .Some(CnServer { target: "me@10.0.0.4", port: "2222" })
+    assert cn_server("me@box:22") == .Some(CnServer { target: "me@box", port: "22" })
+    assert cn_server("rog") == .Some(CnServer { target: "rog" })
+    assert cn_server("me@fe80::1%en0") == .Some(CnServer { target: "me@fe80::1%en0" })
+    for bad in ["", "-oProxyCommand=x", "me@-oProxyCommand", "a b", "me@box;rm", "me@$$(x)", "me@box:0", "me@box:99999", "me@box:2x", "me@", "@box", "a@b@c", "box'"] {
+        assert cn_server(bad) is .None
+    }
+}
+
+test "automation plans are read and come due at the right time" {
+    assert au_parse("npm test") == (.Manual, "npm test")
+    assert au_parse("every 30m: npm test") == (.Every(1800i64), "npm test")
+    assert au_parse("Every 2h: a: b") == (.Every(7200i64), "a: b")
+    assert au_parse("daily 09:30: git pull") == (.Daily(34_200i64), "git pull")
+    assert au_parse("on start: ls") == (.Start, "ls")
+    assert au_parse("echo a: b") == (.Manual, "echo a: b")
+    assert au_parse("every 0m: x") == (.Manual, "every 0m: x")
+    assert au_parse("daily 25:00: x").0 is .Manual
+    assert !au_due(.Every(60i64), 1000i64, 1059i64) && au_due(.Every(60i64), 1000i64, 1060i64)
+    let day = 86_400i64 * 20_000i64
+    // First seen at 10:00, set for 09:30: waits for tomorrow, then runs once.
+    assert !au_due(.Daily(34_200i64), day + 36_000i64, day + 40_000i64)
+    assert au_due(.Daily(34_200i64), day + 36_000i64, day + 86_400i64 + 34_200i64)
+    assert !au_due(.Daily(34_200i64), day + 86_400i64 + 34_200i64, day + 86_400i64 + 50_000i64)
+    assert !au_due(.Manual, 0i64, day) && !au_due(.Start, 0i64, day)
+    assert au_typed("Tests = every 1h: npm test") == .Some(("Tests", "every 1h: npm test"))
+    assert au_typed("Env = A=1 make") == .Some(("Env", "A=1 make"))
+    assert au_typed("no command") is .None && au_typed(" = x") is .None
+}
+
+test "saved servers and automations survive a round trip through the settings file" {
+    let text = "[servers]\n\"me@box:22\" = \"me@box:22\"\n[automations]\nTests = \"every 1h: npm test\"\n"
+    let .Ok(first) = cfg_parse_toml(text) else { assert false; return }
+    assert first.warnings.is_empty()
+    assert first.config.servers.len() == 1u64 && first.config.servers[0].action == "me@box:22"
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(first.config)) else { assert false; return }
+    assert again.config.servers == first.config.servers && again.config.automations == first.config.automations
+}
+
+test "saved entries can be removed again, and shortcut buttons get readable letters" {
+    let text = "theme = \"x\"\n[agents]\nTests = \"npm test\"\n\"Dev server\" = \"npm run dev\"\n"
+    let .Some(less) = cfg_remove_entry(text, "agents.\"Dev server\"") else { assert false; return }
+    let .Ok(left) = cfg_parse_toml(less) else { assert false; return }
+    assert left.config.agents.len() == 1u64 && left.config.agents[0].chord == "Tests"
+    assert ft_initials("Dev server") == "DS" && ft_initials("tests") == "TE" && ft_initials("é") == "é" && ft_initials("") == ""
+}
+
+test "tabs stay inside their session and sessions move as one" {
+    let (ws, _) = ly_workspace_new()
+    let a = ws.tabs[0].session
+    let _ = ly_new_tab(mut ws)
+    let b = ws.tabs[1].session
+    assert a != b
+    let _ = ly_select_tab(mut ws, 0u64)
+    // A second tab for the first session goes next to it, before the other session.
+    let _ = ly_new_tab(mut ws)
+    ft_join(mut ws, a)
+    assert ws.tabs.len() == 3u64 && ws.active == 1u64
+    assert ws.tabs[0].session == a && ws.tabs[1].session == a && ws.tabs[2].session == b
+    assert ft_span(ws, 1u64) == (0u64, 2u64) && ft_leads(ws, 2u64) && !ft_leads(ws, 1u64)
+    assert ft_nth_session(ws, 1u64) == .Some(2u64) && ft_nth_session(ws, 2u64) is .None
+    assert ft_group_count(ws, 0u64) == 2u64
+    // At the edge of its session the whole session moves behind the next one.
+    assert ft_step_tab(mut ws, true)
+    assert ws.tabs[0].session == b && ws.tabs[1].session == a && ws.tabs[2].session == a && ws.active == 2u64
+    assert !ft_step_tab(mut ws, true)
+    assert ft_step_tab(mut ws, false) && ws.active == 1u64
+    assert ft_step_tab(mut ws, false) && ws.active == 0u64 && ws.tabs[1].session == a && ws.tabs[2].session == b
+    // Closing a tab stays in the session, although the other session was used later.
+    let _ = ly_select_tab(mut ws, 2u64)
+    let _ = ly_select_tab(mut ws, 0u64)
+    let _ = ly_close_tab(mut ws, 0u64)
+    assert ws.tabs[ws.active].session == a
+}
+
+test "a shortcut of your own replaces or hides the one that comes with the app" {
+    let m = cht_model()
+    m.agents_ready = [0u64, 1u64]
+    assert ft_shortcuts(m) == [0u64, 1u64]
+    m.cfg.agents = [BtKeybind { chord: "Codex", action: "" }, BtKeybind { chord: "Claude Code", action: "claude --resume" }, BtKeybind { chord: "Tests", action: "make test" }]
+    assert ft_shortcuts(m) == [FT_CUSTOM_AGENT + 1u64, FT_CUSTOM_AGENT + 2u64]
+    assert ft_shortcut_name(m.cfg, 0u64) == "Claude Code" && ft_shortcut_name(m.cfg, FT_CUSTOM_AGENT + 2u64) == "Tests"
+}
+
+test "Mission Control shows what the search finds" {
+    let m = cht_model()
+    let (ws, p0) = ly_workspace_new()
+    m.ws = move ws
+    m.panes.push(cht_pane(p0))
+    let _ = ly_rename_tab(mut m.ws, 0u64, .Some("Web shop"))
+    assert ft_overview_list(m, "") == [0u64] && ft_overview_list(m, " SHOP web ") == [0u64]
+    assert ft_overview_list(m, "zebra").len() == 0u64
+    m.overlay = .Overview { selected: 0u64, find: "zebra" }
+    ft_overview_settle(mut m)
+    assert ft_first_match(m, "shop") == .Some(0u64)
+}
+
+test "the group title above the list follows the sessions you scroll to" {
+    let m = cht_model()
+    m.show_side = true
+    m.cfg.sidebar_width = 236.0
+    let shop = ft_add_group(mut m, "Shop")
+    for i in 1u64..24u64 {
+        let .Some(p) = ly_new_tab(mut m.ws) else { assert false; return }
+        m.panes.push(cht_pane(p))
+        if i >= 8u64 { m.ws.tabs[i].group = shop }
+    }
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    assert ft_pinned_group(m, scene) is .None
+    for _ in 0..4u64 {
+        scene.input_with(mut m, ui.Input.Wheel { x: 100.0, y: 300.0, dy: 120.0 }, bt_draw_window, bt_on_msg)
+        scene.invalidate()
+        let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    }
+    assert ft_pinned_group(m, scene) == .Some(1u64)
+    for _ in 0..8u64 {
+        scene.input_with(mut m, ui.Input.Wheel { x: 100.0, y: 300.0, dy: -120.0 }, bt_draw_window, bt_on_msg)
+        scene.invalidate()
+        let _ = scene.step_with(m, mut shell, text, bt_draw_window)
+    }
+    assert ft_pinned_group(m, scene) is .None
+}

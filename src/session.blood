@@ -1,0 +1,145 @@
+/// Saved workspaces and settings backups (`namespace fruit`).
+namespace fruit
+
+priv const SS_KEEP_BACKUPS: u64 = 20u64
+priv const SS_MAX_BYTES: u64 = 4_194_304u64
+
+/// A split-tree node. A leaf has `dir == 0`; `1` splits left/right and `2` top/bottom.
+@derive(std.Json, Eq, Show)
+priv struct SsNode {
+    dir: u64 = 0u64,
+    ratio: f64 = 0.5,
+    first: u64 = 0u64,
+    second: u64 = 0u64,
+    cwd: str = "",
+    agent: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SsTab {
+    group: u64 = 0u64,
+    /// Another tab of the session before it.
+    joined: bool = false,
+    title: str = "",
+    root: u64 = 0u64,
+    focus: u64 = 0u64,
+    nodes: Vec<SsNode> = [],
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SsGroup {
+    id: u64 = 0u64,
+    name: str = "",
+    color: u64 = 0u64,
+    collapsed: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SsWindow {
+    placed: bool = false,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    active: u64 = 0u64,
+    groups: Vec<SsGroup> = [],
+    tabs: Vec<SsTab> = [],
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SsState {
+    version: u64 = 1u64,
+    windows: Vec<SsWindow> = [],
+}
+
+priv fn ss_dir_of(config_path: str) -> str {
+    try { std.path.parent(config_path)? } catch { NotFound { .. } => "" }
+}
+
+priv fn ss_encode(state: SsState) -> str { std.json.encode(state) }
+
+priv fn ss_decode(text: str) -> Option<SsState> {
+    let got: Option<SsState> = try { .Some(std.json.decode<SsState>(text)?) } catch { std.json.Bad { .. } => .None }
+    if got is .Some(state) && state.version == 1u64 { .Some(move got.unwrap_or(SsState {})) } else { .None }
+}
+
+priv fn ss_load(config_path: str) -> Option<SsState> needs { std.sys.Fs } {
+    let dir = ss_dir_of(config_path)
+    if dir.is_empty() { return .None }
+    match cio_read_text_bounded("${dir}/session.json", "") {
+        .Ok(text) => ss_decode(text),
+        _ => .None,
+    }
+}
+
+/// Writes beside the target and renames, so a crash never leaves half a file.
+priv fn ss_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp: str = "${path}.tmp"
+    try {
+        std.sys.Fs.make_dir_all(ss_dir_of(path))?
+        std.sys.write_text(tmp, text)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ss_save(config_path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = ss_dir_of(config_path)
+    !dir.is_empty() && ss_write("${dir}/session.json", text)
+}
+
+priv fn ss_backup_dir(config_path: str) -> str { "${ss_dir_of(config_path)}/backups" }
+
+/// Backup file names, newest first. Names are timestamps, so text order is time order.
+priv fn ss_list_backups(config_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new<str>()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(ss_backup_dir(config_path))? } catch { std.sys.IoError { .. } => [] }
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".toml") { names.push(entries[i].name.clone()) }
+    }
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+priv fn ss_read_backup(config_path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.contains("/") || !name.ends_with(".toml") { return .None }
+    match cio_read_text_bounded("${ss_backup_dir(config_path)}/${name}", "") {
+        .Ok(text) => .Some(move text),
+        _ => .None,
+    }
+}
+
+/// Saves `text` as a new backup unless the newest one is identical. Old copies past the limit go.
+priv fn ss_backup(config_path: str, text: str, stamp: str) -> bool needs { std.sys.Fs } {
+    if text.is_empty() || ss_dir_of(config_path).is_empty() { return false }
+    let have = ss_list_backups(config_path)
+    if have.len() > 0u64 {
+        if ss_read_backup(config_path, have[0]) is .Some(last) && last == text { return true }
+    }
+    let dir = ss_backup_dir(config_path)
+    let name: str = "${stamp}.toml"
+    let copy: u64 = 2u64
+    while have.contains(name) {
+        name = "${stamp}-${copy}.toml"
+        copy += 1u64
+    }
+    if !ss_write("${dir}/${name}", text) { return false }
+    for i in 0..have.len() {
+        if i + 1u64 >= SS_KEEP_BACKUPS {
+            try { std.sys.Fs.remove("${dir}/${have[i]}")? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+    true
+}
+
+/// `2026-12-29_01-20-05.toml` as `2026-12-29 01:20:05`.
+priv fn ss_backup_label(name: str) -> str {
+    let stem: str = if name.ends_with(".toml") { name[0u64..name.len() - 5u64].clone() } else { name.clone() }
+    if stem.len() < 19u64 || !stem.is_char_boundary(10u64) || !stem.is_char_boundary(11u64) || !stem.is_char_boundary(13u64) || !stem.is_char_boundary(14u64) { return stem }
+    let day: str = stem[0u64..10u64]
+    let hour: str = stem[11u64..13u64]
+    let rest: str = stem[14u64..stem.len()].clone()
+    "${day} ${hour}:${rest.replace("-", ":")}"
+}

@@ -1,0 +1,967 @@
+/// Handlers for Fruit Terminal's own actions, clicks, restore and MCP calls (`namespace fruit`).
+namespace fruit
+
+priv fn ft_tab_by_raw(m: BtWinModel, raw: u64) -> Option<u64> {
+    for i in 0..m.ws.tabs.len() {
+        if ly_tab_raw(m.ws.tabs[i].id) == raw { return .Some(i) }
+    }
+    .None
+}
+
+/// Opens a session in `cwd` (or the current folder) and returns its pane.
+/// Opens the reader or inspector for an address in a new session.
+/// Whether this press is the second one on an empty spot of the top bar.
+priv fn ft_bar_double(mut win: BtWin, x: f32, y: f32, t_ns: u64) -> bool {
+    let bar = bar_metrics(win.model)
+    let empty = win.model.overlay is .None && y >= 0.0 && y < bt_chrome_bar_height(win.model) && x >= bar.left_padding && x < win.model.win_w - bar.right_padding - bar.actions_width
+    // With several tabs in the bar, the middle is taken by them.
+    let tabs = win.scene.rect_of(ui.key("bt_root").child("bt_main").child("bt_bar_wrap").child("bt_bar").child("bt_tabs"))
+    let on_tab = tabs is .Some(r) && x >= r.x && x < r.x + r.w
+    if !empty || on_tab { win.bar_click_ns = 0u64; return false }
+    let again = win.bar_click_ns != 0u64 && t_ns.saturating_sub(win.bar_click_ns) < 500_000_000u64 && std.f32.abs(x - win.bar_click_x) < 5.0
+    win.bar_click_ns = if again { 0u64 } else { t_ns }
+    win.bar_click_x = x
+    again
+}
+
+priv fn ft_expand_window(mut app: BtApp, win_id: u64, by_title: bool) needs { FtMacSys, ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.is_headless { return }
+    if !sm_expand_window(app.wins[wi].sh.host_handle(), by_title) { app.wins[wi].sh.fullscreen() }
+}
+
+/// A typed path with `~` spelled out.
+priv fn br_home(path: str) -> str needs { std.sys.Env } {
+    let t: str = path.trim().clone()
+    if !t.starts_with("~/") { return t }
+    "${std.sys.Env.var("HOME").unwrap_or("")}${t[1u64..t.len()].clone()}"
+}
+
+/// Opens a session running one of this program's own commands on `what`, quoted for the shell.
+priv fn ft_open_tool(mut app: BtApp, win_id: u64, verb: str, what: str, title: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let clean = br_plain(what)
+    let opened = if verb == "ssh" { ft_open_session(mut app, win_id, .None, "", title, mux, now_ns) } else { ft_open_tab(mut app, win_id, "", title, mux, now_ns) }
+    if opened is .Some(pane) {
+        let quoted: str = if std.os.target() is .Windows { "'${std.text.replace(clean, "'", "''")}'" } else { "'${std.text.replace(clean, "'", "'\\''")}'" }
+        let cmd: str = if std.os.target() is .Windows { "cls; & \"${app.deck.exe}\" ${verb} ${quoted}\r" } else { " clear; '${app.deck.exe}' ${verb} ${quoted}\r" }
+        ft_type(mut app, win_id, pane, cmd, mux)
+    }
+}
+
+priv fn ft_open_web(mut app: BtApp, win_id: u64, typed: str, inspect: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(url) = wb_clean_url(typed) else {
+        bt_set_toast(mut app, win_id, "That is not a web address", now_ns)
+        return
+    }
+    if ft_open_session(mut app, win_id, .None, "", wb_host(url), mux, now_ns) is .Some(pane) {
+        let verb = if inspect { "dom" } else { "read" }
+        let cmd: str = if std.os.target() is .Windows { "& \"${app.deck.exe}\" ${verb} \"${url}\"\r" } else { "'${app.deck.exe}' ${verb} '${url}'\r" }
+        ft_type(mut app, win_id, pane, cmd, mux)
+    }
+}
+
+priv fn ft_open_session(mut app: BtApp, win_id: u64, group: Option<u64>, cwd: str, title: str, mux: view BtMux, now_ns: u64) -> Option<PaneId> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let wi = bt_find_win_idx(app.wins.view_of(), win_id)?
+    let active = app.wins[wi].model.ws.active
+    let old_group = if active < app.wins[wi].model.ws.tabs.len() { app.wins[wi].model.ws.tabs[active].group } else { app.wins[wi].model.groups[0].id }
+    let gid = group.unwrap_or(old_group)
+    let folder: str = if cwd.is_empty() { bt_focused_cwd(app, win_id) } else { cwd.clone() }
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else {
+        bt_set_toast(mut app, win_id, "This window is full. Open a new window.", now_ns)
+        return .None
+    }
+    let at = app.wins[wi].model.ws.active
+    app.wins[wi].model.ws.tabs[at].group = gid
+    if !title.is_empty() { let _ = ly_rename_tab(mut app.wins[wi].model.ws, at, .Some(title.clone())) }
+    for g in 0..app.wins[wi].model.groups.len() {
+        if app.wins[wi].model.groups[g].id == gid { app.wins[wi].model.groups[g].collapsed = false }
+    }
+    let groups = ft_clone_groups(app.wins[wi].model.groups.view_of())
+    ft_sort_tabs(mut app.wins[wi].model.ws, groups.view_of())
+    let bounds = bt_ws_bounds(app.wins[wi].model)
+    let metrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size = metrics.grid_for(bounds.w, bounds.h)
+    if bt_spawn_pane(mut app, win_id, pane, size, folder, "", true, mux, now_ns) is .Err(msg) {
+        std.Log.log(.Warn, "fruit-terminal", msg, [])
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w2) { let _ = ly_close_pane(mut app.wins[w2].model.ws, pane) }
+        bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
+        return .None
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    .Some(pane)
+}
+
+/// Opens another tab in the session you are in.
+priv fn ft_open_tab(mut app: BtApp, win_id: u64, cwd: str, title: str, mux: view BtMux, now_ns: u64) -> Option<PaneId> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let wi = bt_find_win_idx(app.wins.view_of(), win_id)?
+    let was = app.wins[wi].model.ws.active
+    if was >= app.wins[wi].model.ws.tabs.len() { return ft_open_session(mut app, win_id, .None, cwd, title, mux, now_ns) }
+    let session = app.wins[wi].model.ws.tabs[was].session
+    let pane = ft_open_session(mut app, win_id, .None, cwd, title, mux, now_ns)?
+    let wj = bt_find_win_idx(app.wins.view_of(), win_id)?
+    ft_join(mut app.wins[wj].model.ws, session)
+    app.wins[wj].model.dirty = true
+    .Some(pane)
+}
+
+/// Makes the active tab the last one of `session`.
+priv fn ft_join(mut ws: LyWorkspace, session: u64) {
+    let cur = ws.active
+    for i in 0..ws.tabs.len() {
+        if i != cur && ws.tabs[i].session == session {
+            let (_, end) = ft_span(ws, i)
+            ws.tabs[cur].session = session
+            ws.tabs[cur].group = ws.tabs[i].group
+            let _ = ly_move_tab(mut ws, cur, if end > cur { end - 1u64 } else { end })
+            return
+        }
+    }
+}
+
+/// Closes every tab of a session, asking first when something still runs in it.
+priv fn ft_close_session(mut app: BtApp, win_id: u64, ti: u64, ask: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if ti >= app.wins[wi].model.ws.tabs.len() { return }
+    let (start, end) = ft_span(app.wins[wi].model.ws, ti)
+    let running = 0u64
+    for i in start..end { running += bt_count_running_in_tab(app.wins[wi].model, i) }
+    if ask && app.cfg.confirm_close && running > 0u64 {
+        let title = ft_session_label(app.wins[wi].model, start)
+        let session = app.wins[wi].model.ws.tabs[ti].session
+        ft_open_overlay(mut app, win_id, .Confirm { kind: .CloseSession(session), running_count: running, title })
+        return
+    }
+    let last = end
+    while last > start {
+        last -= 1u64
+        bt_close_tab_force(mut app, win_id, last, mux, now_ns)
+    }
+}
+
+/// `fruit-terminal open` in a shell asks for a tab of its own. Only programs that can read this
+/// account's private key file can ask, so text printed from elsewhere cannot open anything.
+priv fn ft_asked_open(mut app: BtApp, win_id: u64, title: str, body: str) -> bool {
+    if app.deck.open_key.is_empty() || title != "fruit-open:${app.deck.open_key}" { return false }
+    if app.deck.asked.len() < 8u64 { app.deck.asked.push((win_id, body.clone())) }
+    true
+}
+
+priv fn ft_file_title(path: str) -> str {
+    let name: str = try { std.path.file_name(path)? } catch { std.NotFound { .. } => "File" }
+    ch_sanitize_title(name)
+}
+
+priv fn ft_save_shortcut(mut app: BtApp, win_id: u64, title: str, cmd: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    bt_persist_field(mut app, win_id, "agents.${toml.format_toml_string(title)}", cmd, true, now_ns)
+    app.cfg_store.stamp = cio_empty_stamp()
+    bt_reload_config(mut app, win_id, mux, now_ns, false)
+}
+
+/// Takes a shortcut away. One that comes with the app is kept as an empty entry, so it can come back.
+priv fn ft_drop_shortcut(mut app: BtApp, win_id: u64, k: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if k < FT_AGENTS.len() {
+        ft_save_shortcut(mut app, win_id, FT_AGENTS[k].name, "", mux, now_ns)
+        return
+    }
+    if k < FT_CUSTOM_AGENT || k - FT_CUSTOM_AGENT >= app.cfg.agents.len() { return }
+    let own = k - FT_CUSTOM_AGENT
+    let name = app.cfg.agents[own].chord.clone()
+    if ft_agent_named(name) is .Some(_) && !app.cfg.agents[own].action.is_empty() { ft_save_shortcut(mut app, win_id, name, "", mux, now_ns) }
+    else { ft_exec(mut app, win_id, .RemoveSaved(own), mux, now_ns) }
+}
+
+priv fn ft_clone_groups(src: [FtGroup]) -> Vec<FtGroup> {
+    let out: Vec<FtGroup> = Vec.with_capacity<FtGroup>(src.len())
+    for i in 0..src.len() { out.push(FtGroup { id: src[i].id, name: src[i].name.clone(), color: src[i].color, collapsed: src[i].collapsed }) }
+    out
+}
+
+/// Adds a group and returns its id, or the last group when the limit is reached.
+priv fn ft_add_group(mut m: BtWinModel, name: str) -> u64 {
+    if m.groups.len() >= FT_MAX_GROUPS { return m.groups[m.groups.len() - 1u64].id }
+    let id = ft_next_group_id(m.groups.view_of())
+    m.groups.push(FtGroup { id, name: name.clone(), color: m.groups.len() % FT_COLORS.len() })
+    id
+}
+
+priv fn ft_open_overlay(mut app: BtApp, win_id: u64, move overlay: BtOverlay) needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    bt_clear_pending_clipboard_if_overlay(mut app, wi)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = move overlay
+    app.wins[wi].model.dirty = true
+}
+
+priv fn ft_group_name(m: BtWinModel, id: u64) -> str { m.groups[ft_group_rank(m.groups.view_of(), id)].name.clone() }
+
+priv fn ft_exec(mut app: BtApp, win_id: u64, action: BtAction, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active = app.wins[wi].model.ws.active
+    if active >= app.wins[wi].model.ws.tabs.len() { return }
+    match action {
+        .ToggleSidebar => ft_msg(mut app, win_id, .ToggleSidebar, mux, now_ns),
+        .OpenOverview => {
+            if app.wins[wi].model.overlay is .Overview { .. } {
+                ft_open_overlay(mut app, win_id, .None)
+            } else {
+                ft_open_overlay(mut app, win_id, .Overview { selected: active, find: "" })
+            }
+        }
+        .NextWaiting => match ft_find_waiting(app, win_id) {
+            .Some((w, tab)) => {
+                if w != win_id { ft_show_window(mut app, w) }
+                bt_handle_msg(mut app, w, .SelectTab(tab), mux, now_ns)
+            }
+            .None => bt_set_toast(mut app, win_id, "No session needs you right now", now_ns),
+        },
+        .NewGroup => {
+            let name = "Group ${app.wins[wi].model.groups.len() + 1u64}"
+            let id = ft_add_group(mut app.wins[wi].model, name)
+            if ft_open_session(mut app, win_id, .Some(id), "", "", mux, now_ns) is .Some(_) {
+                ft_open_overlay(mut app, win_id, .Rename { target: .Group(id), text: name })
+            }
+        }
+        .NextGroup | .PrevGroup => {
+            let step: i64 = if action == .NextGroup { 1i64 } else { -1i64 }
+            if ft_neighbor_group_tab(app.wins[wi].model.ws, app.wins[wi].model.groups.view_of(), step) is .Some(t) {
+                bt_handle_msg(mut app, win_id, .SelectTab(t), mux, now_ns)
+            }
+        }
+        .MoveToNextGroup => {
+            let n = app.wins[wi].model.groups.len()
+            if n < 2u64 {
+                bt_set_toast(mut app, win_id, "Make another group first", now_ns)
+                return
+            }
+            let at = ft_group_rank(app.wins[wi].model.groups.view_of(), app.wins[wi].model.ws.tabs[active].group)
+            let next = app.wins[wi].model.groups[(at + 1u64) % n].id
+            let (from, end) = ft_span(app.wins[wi].model.ws, active)
+            for i in from..end { app.wins[wi].model.ws.tabs[i].group = next }
+            let groups = ft_clone_groups(app.wins[wi].model.groups.view_of())
+            ft_sort_tabs(mut app.wins[wi].model.ws, groups.view_of())
+            bt_set_toast(mut app, win_id, "Moved to ${ft_group_name(app.wins[wi].model, next)}", now_ns)
+        }
+        .RenameSession => ft_msg(mut app, win_id, .RenameSession(ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)), mux, now_ns),
+        .RenameGroup => ft_msg(mut app, win_id, .RenameGroup(app.wins[wi].model.ws.tabs[active].group), mux, now_ns),
+        .ToggleBroadcast => {
+            let on = !app.wins[wi].model.broadcast
+            app.wins[wi].model.broadcast = on
+            bt_set_toast(mut app, win_id, if on { "Typing goes to every session in this group" } else { "Typing goes to one session" }, now_ns)
+        }
+        .NextDisplay => app.deck.moves.push(FtDisplayMove { win_id, steps: 1u64 }),
+        .WindowOnNextDisplay => {
+            bt_exec_action(mut app, win_id, .NewWindow, mux, now_ns)
+            let newest = app.wins[app.wins.len() - 1u64].model.win_id
+            if newest != win_id { app.deck.moves.push(FtDisplayMove { win_id: newest, steps: 1u64 }) }
+        }
+        .OpenBackups => {
+            ft_open_overlay(mut app, win_id, .Settings { tab: .Backup })
+            ft_refresh_backups(mut app, win_id)
+        }
+        .OpenRemote => ft_open_overlay(mut app, win_id, .Settings { tab: .Remote }),
+        .BrowseWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Browse, text: "" }),
+        .OpenFile => ft_open_overlay(mut app, win_id, .Rename { target: .File, text: "" }),
+        .ReadWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Web(false), text: "https://" }),
+        .InspectWeb => ft_open_overlay(mut app, win_id, .Rename { target: .Web(true), text: "https://" }),
+        .ExpandWindow => app.deck.expand = .Some((win_id, false)),
+        .ToggleFullScreen => app.wins[wi].sh.fullscreen(),
+        .NewSession => ft_msg(mut app, win_id, .NewSession, mux, now_ns),
+        .NewShortcut => ft_open_overlay(mut app, win_id, .Rename { target: .Shortcut, text: "" }),
+        .RemoveSaved(k) => {
+            let (table, name): (str, str) = if k < 1000u64 && k < app.cfg.agents.len() { ("agents", app.cfg.agents[k].chord.clone()) }
+                else if k >= 1000u64 && k < 2000u64 && k - 1000u64 < app.cfg.automations.len() { ("automations", app.cfg.automations[k - 1000u64].chord.clone()) }
+                else if k >= 2000u64 && k - 2000u64 < app.cfg.servers.len() { ("servers", app.cfg.servers[k - 2000u64].chord.clone()) }
+                else { return }
+            let hidden = table == "agents" && app.cfg.agents[k].action.is_empty()
+            if cfg_remove_entry(app.cfg_store.raw, "${table}.${toml.format_toml_string(name)}") is .Some(text) && (cio_write_atomic(mut app.cfg_store, text, .Loaded) is .Ok(_)) {
+                app.cfg_store.stamp = cio_empty_stamp()
+                bt_reload_config(mut app, win_id, mux, now_ns, false)
+                bt_set_toast(mut app, win_id, if hidden { "${name} is back" } else { "Removed ${name}" }, now_ns)
+            } else { bt_set_toast(mut app, win_id, "The settings file could not be changed", now_ns) }
+        }
+        .SearchSessions => {
+            // The box is in the wide sidebar; otherwise the command menu searches sessions too.
+            if app.wins[wi].model.show_side && app.cfg.sidebar_width >= FT_SIDE_MIN { ft_open_overlay(mut app, win_id, .Rename { target: .Find, text: "" }) }
+            else { bt_exec_action(mut app, win_id, .OpenPalette, mux, now_ns) }
+        }
+        .ConnectSsh => ft_open_overlay(mut app, win_id, .Rename { target: .Server, text: "" }),
+        .NewAutomation => ft_open_overlay(mut app, win_id, .Rename { target: .Automation, text: "" }),
+        .OpenServer(i) => if i < app.cfg.servers.len() {
+            let address = app.cfg.servers[i].action.clone()
+            ft_connect(mut app, win_id, address, mux, now_ns)
+        },
+        .RunAutomation(i) => ft_run_job(mut app, win_id, i, true, mux, now_ns),
+        .LaunchAgent(idx) => {
+            let cmd = ft_agent_command(app, idx)
+            if cmd.is_empty() { return }
+            if ft_open_session(mut app, win_id, .None, "", "", mux, now_ns) is .Some(pane) { ft_type(mut app, win_id, pane, "${cmd}\r", mux) }
+        }
+        _ => {}
+    }
+}
+
+priv fn ft_refresh_backups(mut app: BtApp, win_id: u64) needs { std.sys.Fs } {
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        app.wins[wi].model.backups = ss_list_backups(app.cfg_store.path)
+        app.wins[wi].model.dirty = true
+    }
+}
+
+/// Backs up the settings file as it is on disk, comments included.
+priv fn ft_backup_now(app: BtApp) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match cio_read_text_bounded(app.cfg_store.path, "") {
+        .Ok(text) => ss_backup(app.cfg_store.path, text, ft_stamp(app)),
+        _ => ss_backup(app.cfg_store.path, cfg_render_toml_filtered(app.cfg, true, cfg_default()), ft_stamp(app)),
+    }
+}
+
+priv fn ft_save_flag(mut app: BtApp, win_id: u64, key: str, on: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    bt_persist_field(mut app, win_id, key, if on { "true" } else { "false" }, false, now_ns)
+    bt_apply_config_all(mut app, mux, now_ns, false)
+}
+
+priv fn ft_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    match msg {
+        .ToggleSidebar => {
+            app.cfg.sidebar = !app.cfg.sidebar
+            ft_save_flag(mut app, win_id, "sidebar", app.cfg.sidebar, mux, now_ns)
+        }
+        .StepSidebar(dir) => {
+            let old = app.cfg.sidebar_width
+            app.cfg.sidebar_width = if old < FT_SIDE_MIN { if dir > 0i32 { FT_SIDE_MIN } else { FT_SLIM_W } }
+                else if old <= FT_SIDE_MIN && dir < 0i32 { FT_SLIM_W }
+                else { ch_clamp_f32(old + dir.to_f32() * 12.0, FT_SIDE_MIN, FT_SIDE_MAX) }
+            bt_persist_field(mut app, win_id, "sidebar_width", bt_fmt_f32_toml(app.cfg.sidebar_width), false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ShrinkSidebar => {
+            app.cfg.sidebar_width = if app.cfg.sidebar_width < FT_SIDE_MIN { cfg_default().sidebar_width } else { FT_SLIM_W }
+            bt_persist_field(mut app, win_id, "sidebar_width", bt_fmt_f32_toml(app.cfg.sidebar_width), false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleUsage => {
+            app.cfg.show_usage = !app.cfg.show_usage
+            ft_save_flag(mut app, win_id, "show_usage", app.cfg.show_usage, mux, now_ns)
+        }
+        .ToggleAgentNotify => {
+            app.cfg.agent_notify = !app.cfg.agent_notify
+            ft_save_flag(mut app, win_id, "agent_notify", app.cfg.agent_notify, mux, now_ns)
+        }
+        .ToggleRestore => {
+            app.cfg.restore_session = !app.cfg.restore_session
+            ft_save_flag(mut app, win_id, "restore_session", app.cfg.restore_session, mux, now_ns)
+        }
+        .ToggleResume => {
+            app.cfg.resume_agents = !app.cfg.resume_agents
+            ft_save_flag(mut app, win_id, "resume_agents", app.cfg.resume_agents, mux, now_ns)
+        }
+        .SetAccent(i) => {
+            app.cfg.accent = FT_ACCENTS[i % FT_ACCENTS.len()].clone()
+            bt_persist_field(mut app, win_id, "accent", app.cfg.accent.clone(), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .SetMcp(mode) => {
+            app.cfg.mcp = mode
+            bt_persist_field(mut app, win_id, "mcp", mc_mode_str(mode), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .SetRemote(mode) => {
+            app.cfg.remote = mode
+            app.remote.error = ""
+            bt_persist_field(mut app, win_id, "remote", rm_mode_str(mode), true, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .SetRemoteLan(on) => {
+            app.cfg.remote_lan = on
+            app.remote.error = ""
+            bt_persist_field(mut app, win_id, "remote_lan", if on { "true" } else { "false" }, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .CopyRemoteLink => {
+            let _ = app.wins[wi].sh.clipboard_write(app.remote.link)
+            bt_set_toast(mut app, win_id, "Link copied. Anyone with it can connect.", now_ns)
+        }
+        .OpenRemoteLink => {
+            let ok: bool = try {
+                ui.desktop.open_url(app.remote.link)?
+                true
+            } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false }
+            if !ok { bt_set_toast(mut app, win_id, "Failed to open the browser", now_ns) }
+        }
+        .NewRemoteKey => {
+            rm_stop(mut app.remote)
+            app.remote.key = ""
+            let _ = try { std.sys.Fs.remove(rm_key_path(app.cfg_store.path))?; true } catch { std.sys.IoError { .. } => false }
+            bt_set_toast(mut app, win_id, "New key made. Old links stopped working.", now_ns)
+        }
+        .CopyMcpSetup(kind) => {
+            let _ = app.wins[wi].sh.clipboard_write(mc_setup_text(kind, app.deck.exe))
+            bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns)
+        }
+        .ToggleGroup(id) => {
+            let g = ft_group_rank(app.wins[wi].model.groups.view_of(), id)
+            app.wins[wi].model.groups[g].collapsed = !app.wins[wi].model.groups[g].collapsed
+            app.wins[wi].model.dirty = true
+        }
+        .CycleGroupColor(id) => {
+            let g = ft_group_rank(app.wins[wi].model.groups.view_of(), id)
+            app.wins[wi].model.groups[g].color = (app.wins[wi].model.groups[g].color + 1u64) % FT_COLORS.len()
+            app.wins[wi].model.dirty = true
+        }
+        .NewInGroup(id) => { let _ = ft_open_session(mut app, win_id, .Some(id), "", "", mux, now_ns) }
+        .NewGroup => ft_exec(mut app, win_id, .NewGroup, mux, now_ns),
+        .RenameGroup(id) => {
+            let name = ft_group_name(app.wins[wi].model, id)
+            ft_open_overlay(mut app, win_id, .Rename { target: .Group(id), text: name })
+        }
+        .RenameSession(raw) => {
+            let name: str = match ft_tab_by_raw(app.wins[wi].model, raw) {
+                .Some(t) => ft_session_label(app.wins[wi].model, t),
+                .None => return,
+            }
+            ft_open_overlay(mut app, win_id, .Rename { target: .Session(raw), text: name })
+        }
+        .RenameAccept => {
+            let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            if move prev is .Rename { target, text } {
+                let name: str = text.trim().clone()
+                match target {
+                    // An empty name goes back to the automatic one.
+                    .Session(raw) => if ft_tab_by_raw(app.wins[wi].model, raw) is .Some(t) {
+                        let _ = ly_rename_tab(mut app.wins[wi].model.ws, t, if name.is_empty() { .None } else { .Some(name) })
+                    },
+                    .Browse => ft_open_tool(mut app, win_id, "browse", br_address(name), "Browser", mux, now_ns),
+                    .File => if !name.is_empty() { ft_open_tool(mut app, win_id, "open --here", br_home(name), ft_file_title(name), mux, now_ns) },
+                    .Server => ft_connect(mut app, win_id, name, mux, now_ns),
+                    .Find => if ft_first_match(app.wins[wi].model, name) is .Some(ti) { bt_exec_action(mut app, win_id, .SelectTab(ti), mux, now_ns) },
+                    .EditShortcut(k) => match au_typed(name) {
+                        .Some((title, cmd)) => {
+                            if title != ft_shortcut_name(app.cfg, k) { ft_drop_shortcut(mut app, win_id, k, mux, now_ns) }
+                            ft_save_shortcut(mut app, win_id, title, cmd, mux, now_ns)
+                            bt_set_toast(mut app, win_id, "Shortcut ${title} saved", now_ns)
+                        }
+                        .None => bt_set_toast(mut app, win_id, "Write it as: Name = command", now_ns),
+                    },
+                    .Shortcut => match au_typed(name) {
+                        .Some((title, cmd)) => {
+                            ft_save_shortcut(mut app, win_id, title, cmd, mux, now_ns)
+                            bt_set_toast(mut app, win_id, "Shortcut ${title} added", now_ns)
+                        }
+                        .None => bt_set_toast(mut app, win_id, "Write it as: Name = command", now_ns),
+                    },
+                    .Automation => match au_typed(name) {
+                        .Some((title, cmd)) => {
+                            bt_persist_field(mut app, win_id, "automations.${toml.format_toml_string(title)}", cmd, true, now_ns)
+                            app.cfg_store.stamp = cio_empty_stamp()
+                            bt_reload_config(mut app, win_id, mux, now_ns, false)
+                            bt_set_toast(mut app, win_id, "Automation ${title} saved", now_ns)
+                        }
+                        .None => bt_set_toast(mut app, win_id, "Write it as: Name = command", now_ns),
+                    },
+                    .Web(inspect) => ft_open_web(mut app, win_id, name, inspect, mux, now_ns),
+                    .Group(id) => if !name.is_empty() {
+                        let g = ft_group_rank(app.wins[wi].model.groups.view_of(), id)
+                        app.wins[wi].model.groups[g].name = name
+                    },
+                }
+                bt_sync_native_title(mut app.wins[wi])
+            }
+            app.wins[wi].model.dirty = true
+        }
+        .Launch(i) => ft_exec(mut app, win_id, .LaunchAgent(i), mux, now_ns),
+        .ExpandWindow => app.deck.expand = .Some((win_id, false)),
+        .NewShortcut => ft_exec(mut app, win_id, .NewShortcut, mux, now_ns),
+        .SearchSessions => ft_exec(mut app, win_id, .SearchSessions, mux, now_ns),
+        .NewSession => { let _ = ft_open_session(mut app, win_id, .None, "", "", mux, now_ns) }
+        .CloseSession(ti) => ft_close_session(mut app, win_id, ti, true, mux, now_ns),
+        .EditShortcuts => {
+            app.wins[wi].model.edit_shortcuts = !app.wins[wi].model.edit_shortcuts
+            app.wins[wi].model.dirty = true
+        }
+        .EditShortcut(k) => {
+            let text = "${ft_shortcut_name(app.cfg, k)} = ${ft_agent_command(app, k)}"
+            ft_open_overlay(mut app, win_id, .Rename { target: .EditShortcut(k), text })
+        }
+        .DropShortcut(k) => ft_drop_shortcut(mut app, win_id, k, mux, now_ns),
+        .OpenBrowser => ft_open_tool(mut app, win_id, "browse", "about:blank", "Browser", mux, now_ns),
+        .OpenOverview => ft_exec(mut app, win_id, .OpenOverview, mux, now_ns),
+        .OverviewPick(t) => {
+            ft_open_overlay(mut app, win_id, .None)
+            bt_handle_msg(mut app, win_id, .SelectTab(t), mux, now_ns)
+        }
+        .BackupNow => {
+            let ok = ft_backup_now(app)
+            ft_refresh_backups(mut app, win_id)
+            bt_set_toast(mut app, win_id, if ok { "Settings backed up" } else { "Failed to back up settings" }, now_ns)
+        }
+        .RestoreBackup(i) => {
+            if i >= app.wins[wi].model.backups.len() { return }
+            let name = app.wins[wi].model.backups[i].clone()
+            let .Some(text) = ss_read_backup(app.cfg_store.path, name) else {
+                bt_set_toast(mut app, win_id, "Failed to read that backup", now_ns)
+                return
+            }
+            if !ft_backup_now(app) {
+                bt_set_toast(mut app, win_id, "Failed to save the current settings first, so nothing was changed", now_ns)
+                return
+            }
+            if cio_write_atomic(mut app.cfg_store, text, .Loaded) is .Err(why) {
+                bt_set_toast(mut app, win_id, why, now_ns)
+                return
+            }
+            bt_reload_config(mut app, win_id, mux, now_ns, true)
+            ft_refresh_backups(mut app, win_id)
+            bt_set_toast(mut app, win_id, "Restored settings from ${ss_backup_label(name)}", now_ns)
+        }
+        .RevealBackups => {
+            let _ = ft_backup_now(app)
+            ft_refresh_backups(mut app, win_id)
+            let ok: bool = try {
+                ui.desktop.reveal_file(ss_backup_dir(app.cfg_store.path))?
+                true
+            } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false }
+            if !ok { bt_set_toast(mut app, win_id, "Failed to show the backup folder", now_ns) }
+        }
+        _ => {}
+    }
+}
+
+/// Keys for the rename sheet and Mission Control. Returns whether the key was used.
+priv fn ft_overlay_key(mut app: BtApp, win_id: u64, key: i32, repeat: bool, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let kind: u64 = match app.wins[wi].model.overlay { .Overview { .. } => 1u64, .Rename { .. } => 2u64, _ => 0u64 }
+    if kind == 0u64 { return false }
+    if key == ui.engine.HOST_KEY_ESCAPE {
+        ft_open_overlay(mut app, win_id, .None)
+        return true
+    }
+    if kind == 2u64 {
+        if key == ui.engine.HOST_KEY_ENTER && !repeat { ft_msg(mut app, win_id, .RenameAccept, mux, now_ns) }
+        if key == ui.engine.HOST_KEY_BACKSPACE {
+            let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            if move prev is .Rename { target, text } {
+                app.wins[wi].model.overlay = .Rename { target, text: bt_pop_utf8_scalar(text) }
+            }
+            app.wins[wi].model.dirty = true
+        }
+        if key == ui.engine.HOST_KEY_SPACE { ft_rename_type(mut app.wins[wi], " ") }
+        return true
+    }
+    let (at, find): (u64, str) = match app.wins[wi].model.overlay { .Overview { selected, find } => (selected, find.clone()), _ => (0u64, "") }
+    if key == ui.engine.HOST_KEY_BACKSPACE || key == ui.engine.HOST_KEY_SPACE {
+        if key == ui.engine.HOST_KEY_SPACE { ft_rename_type(mut app.wins[wi], " ") } else {
+            app.wins[wi].model.overlay = .Overview { selected: at, find: bt_pop_utf8_scalar(find) }
+            ft_overview_settle(mut app.wins[wi].model)
+        }
+        return true
+    }
+    let shown = ft_overview_list(app.wins[wi].model, find)
+    if shown.len() == 0u64 { return true }
+    let place = 0u64
+    for i in 0..shown.len() { if shown[i] == at { place = i } }
+    let cols = ft_overview_cols(app.wins[wi].model)
+    if key == ui.engine.HOST_KEY_ENTER && !repeat {
+        ft_msg(mut app, win_id, .OverviewPick(shown[place]), mux, now_ns)
+        return true
+    } else if key == ui.engine.HOST_KEY_RIGHT {
+        place += 1u64
+    } else if key == ui.engine.HOST_KEY_LEFT && place > 0u64 {
+        place -= 1u64
+    } else if key == ui.engine.HOST_KEY_DOWN {
+        place += cols
+    } else if key == ui.engine.HOST_KEY_UP && place >= cols {
+        place -= cols
+    }
+    app.wins[wi].model.overlay = .Overview { selected: shown[std.num.min(place, shown.len() - 1u64)], find }
+    app.wins[wi].model.dirty = true
+    true
+}
+
+/// After typing, the first match is selected when the old choice is no longer shown.
+priv fn ft_overview_settle(mut m: BtWinModel) {
+    if m.overlay is .Overview { selected, find } {
+        let shown = ft_overview_list(m, find)
+        let still = false
+        for i in 0..shown.len() { if shown[i] == selected { still = true } }
+        if !still && shown.len() > 0u64 { m.overlay = .Overview { selected: shown[0], find: find.clone() } }
+    }
+    m.dirty = true
+}
+
+priv fn ft_rename_type(mut win: BtWin, add: str) {
+    let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
+    match move prev { .Rename { target, text } => {
+        let next: str = if text.len() + add.len() <= (if target is .Session(_) | .Group(_) | .Find { 80u64 } else { 4000u64 }) { std.text.concat(text, add) } else { text.clone() }
+        win.model.overlay = .Rename { target, text: next }
+    }, .Overview { selected, find } => {
+        let next: str = if find.len() < 80u64 { std.text.concat(find, add) } else { find.clone() }
+        win.model.overlay = .Overview { selected, find: next }
+        ft_overview_settle(mut win.model)
+    }, _ => {} }
+    win.model.dirty = true
+}
+
+/// Rebuilds the splits under one saved node. The focused pane becomes its first child.
+priv fn ft_restore_node(mut app: BtApp, win_id: u64, tab: SsTab, node: u64, pane: PaneId, mut left: u64, mut leaves: Vec<(u64, PaneId)>, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if node >= tab.nodes.len() || left == 0u64 { return }
+    left -= 1u64
+    if tab.nodes[node].dir == 0u64 {
+        leaves.push((node, pane))
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !ly_focus_pane(mut app.wins[wi].model.ws, pane) { return }
+    let dir: SplitDir = if tab.nodes[node].dir == 1u64 { .Horizontal } else { .Vertical }
+    let .Some(fresh) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
+    let at = app.wins[wi].model.ws.active
+    let split: Option<SplitId> = .None
+    for n in 0..app.wins[wi].model.ws.tabs[at].nodes.len() {
+        if app.wins[wi].model.ws.tabs[at].nodes[n] is .Split { id, .. } {
+            if split is .None || ly_split_raw(id) > ly_split_raw(split.unwrap_or(id)) { split = .Some(id) }
+        }
+    }
+    if split is .Some(id) { let _ = ly_resize_split(mut app.wins[wi].model.ws, id, tab.nodes[node].ratio.to_f32()) }
+    let metrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let bounds = bt_ws_bounds(app.wins[wi].model)
+    let size = metrics.grid_for(bounds.w * 0.5, bounds.h * 0.5)
+    if bt_spawn_pane(mut app, win_id, fresh, size, ft_leaf_cwd(tab, tab.nodes[node].second), "", true, mux, now_ns) is .Err(_) {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w2) { let _ = ly_close_pane(mut app.wins[w2].model.ws, fresh) }
+        ft_restore_node(mut app, win_id, tab, tab.nodes[node].first, pane, mut left, mut leaves, mux, now_ns)
+        return
+    }
+    ft_restore_node(mut app, win_id, tab, tab.nodes[node].first, pane, mut left, mut leaves, mux, now_ns)
+    ft_restore_node(mut app, win_id, tab, tab.nodes[node].second, fresh, mut left, mut leaves, mux, now_ns)
+}
+
+priv fn ft_restore_tab(mut app: BtApp, win_id: u64, tab: SsTab, pane: PaneId, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let at = app.wins[wi].model.ws.active
+    app.wins[wi].model.ws.tabs[at].group = app.wins[wi].model.groups[ft_group_rank(app.wins[wi].model.groups.view_of(), tab.group)].id
+    if !tab.title.is_empty() { let _ = ly_rename_tab(mut app.wins[wi].model.ws, at, .Some(tab.title.clone())) }
+    let left: u64 = LY_MAX_PANES_PER_TAB
+    let leaves: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+    ft_restore_node(mut app, win_id, tab, tab.root, pane, mut left, mut leaves, mux, now_ns)
+    for (node, id) in leaves {
+        if node == tab.focus {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(w2) { let _ = ly_focus_pane(mut app.wins[w2].model.ws, id) }
+        }
+        if app.cfg.resume_agents && !tab.nodes[node].agent.is_empty() {
+            for a in 0..FT_AGENTS.len() {
+                if FT_AGENTS[a].key == tab.nodes[node].agent && !FT_AGENTS[a].resume.is_empty() {
+                    ft_type(mut app, win_id, id, "${FT_AGENTS[a].resume}\r", mux)
+                }
+            }
+        }
+    }
+}
+
+/// Reopens the saved workspace. Returns the first window, or `.None` when there is nothing to open.
+priv fn ft_restore(mut app: BtApp, mux: view BtMux, now_ns: u64) -> Option<u64> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let state = ss_load(app.cfg_store.path)?
+    let first: Option<u64> = .None
+    for w in 0..std.num.min(state.windows.len(), 16u64) {
+        if state.windows[w].tabs.len() == 0u64 { continue }
+        let cwd = ft_leaf_cwd(state.windows[w].tabs[0], state.windows[w].tabs[0].root)
+        let .Some(win_id) = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, cwd, "", true, now_ns) else { continue }
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
+        if first is .None { first = .Some(win_id) }
+        if state.windows[w].groups.len() > 0u64 {
+            app.wins[wi].model.groups.clear()
+            for g in 0..std.num.min(state.windows[w].groups.len(), FT_MAX_GROUPS) {
+                let src = state.windows[w].groups[g]
+                app.wins[wi].model.groups.push(FtGroup { id: src.id, name: src.name.clone(), color: src.color % FT_COLORS.len(), collapsed: src.collapsed })
+            }
+        }
+        let ww = state.windows[w].w.to_f32()
+        let wh = state.windows[w].h.to_f32()
+        if ww >= 200.0 && wh >= 120.0 && ww <= 16_000.0 && wh <= 16_000.0 {
+            app.wins[wi].sh.set_logical_size(dm_ceil_u32(ww), dm_ceil_u32(wh))
+            app.wins[wi].model.win_w = ww
+            app.wins[wi].model.win_h = wh
+            app.wins[wi].scene.input_with(mut app.wins[wi].model, ui.Input.Resize { width: ww, height: wh }, bt_draw_window, bt_on_msg)
+        }
+        // Refused when that display is no longer connected; the window then stays where macOS put it.
+        if state.windows[w].placed { let _ = app.wins[wi].sh.set_panel_origin(state.windows[w].x.to_f32(), state.windows[w].y.to_f32()) }
+        for t in 0..state.windows[w].tabs.len() {
+            let tab = state.windows[w].tabs[t]
+            if t == 0u64 {
+                if ly_active_pane(app.wins[wi].model.ws) is .Some(pane) { ft_restore_tab(mut app, win_id, tab, pane, mux, now_ns) }
+            } else if ft_open_session(mut app, win_id, .Some(tab.group), ft_leaf_cwd(tab, tab.root), "", mux, now_ns) is .Some(pane) {
+                if tab.joined {
+                    let ws_at = app.wins[wi].model.ws.active
+                    if ws_at > 0u64 { let before = app.wins[wi].model.ws.tabs[ws_at - 1u64].session; ft_join(mut app.wins[wi].model.ws, before) }
+                }
+                ft_restore_tab(mut app, win_id, tab, pane, mux, now_ns)
+            }
+        }
+        // Opening a session unfolds its group, so put the saved state back afterwards.
+        for g in 0..app.wins[wi].model.groups.len() {
+            app.wins[wi].model.groups[g].collapsed = state.windows[w].groups[g].collapsed
+        }
+        let _ = ly_select_tab(mut app.wins[wi].model.ws, std.num.min(state.windows[w].active, app.wins[wi].model.ws.tabs.len() - 1u64))
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        bt_step_present_window(mut app.wins[wi], now_ns, false, true)
+    }
+    first
+}
+
+priv fn mc_is_folder(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn mc_ok(text: str) -> McReply { McReply { ok: true, text: text.clone() } }
+priv fn mc_no(text: str) -> McReply { McReply { ok: false, text: text.clone() } }
+
+priv fn mc_find(app: BtApp, id: str) -> Option<(u64, u64)> {
+    for w in 0..app.wins.len() {
+        for t in 0..app.wins[w].model.ws.tabs.len() {
+            if mc_session_id(app.wins[w].model.win_id, ly_tab_raw(app.wins[w].model.ws.tabs[t].id)) == id { return .Some((w, t)) }
+        }
+    }
+    .None
+}
+
+priv fn mc_list(app: BtApp) -> str {
+    let rows: Vec<McSession> = Vec.new<McSession>()
+    for w in 0..app.wins.len() {
+        for t in 0..app.wins[w].model.ws.tabs.len() {
+            let row = ft_row(app.wins[w].model, app.wins[w].model.ws.tabs[t])
+            rows.push(McSession {
+                session: mc_session_id(app.wins[w].model.win_id, ly_tab_raw(app.wins[w].model.ws.tabs[t].id)),
+                name: ft_session_label(app.wins[w].model, t),
+                group: ft_group_name(app.wins[w].model, app.wins[w].model.ws.tabs[t].group),
+                status: ft_status_text(row),
+                agent: match row.agent { .Some(a) => FT_AGENTS[a % FT_AGENTS.len()].key.clone(), .None => "" },
+                folder: row.cwd.clone(),
+                cpu_percent: row.cpu_pct.to_u64(),
+                memory_mb: row.rss / 1_048_576u64,
+                active: t == app.wins[w].model.ws.active && app.wins[w].model.is_focused,
+            })
+        }
+    }
+    std.json.encode(rows)
+}
+
+/// The latest `want` lines, scrollback first, without the empty rows under the prompt.
+priv fn mc_read(term: vt.Terminal, want: u64) -> str {
+    let limit = std.num.max(1u64, std.num.min(want, MC_MAX_READ_LINES))
+    let lines: Vec<str> = Vec.new<str>()
+    let r = term.size().rows
+    while r > 0u64 && lines.len() < limit {
+        r -= 1u64
+        let line = term.row_text(r).trim_end().clone()
+        if lines.len() > 0u64 || !line.is_empty() { lines.push(line) }
+    }
+    let s = term.scrollback_len()
+    while s > 0u64 && lines.len() < limit {
+        s -= 1u64
+        lines.push(term.scrollback_row_text(s).trim_end().clone())
+    }
+    lines.reverse()
+    std.text.join(lines, "\n")
+}
+
+priv fn mc_execute(mut app: BtApp, call: McCall, mode: FtMcpMode, who: str, mux: view BtMux, now_ns: u64) -> McReply needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if !mc_allowed(call.tool, mode) {
+        return mc_no(if mode == .Read { "${who} can only look at sessions. This can be changed in Fruit Terminal, Settings." } else { "Unknown tool." })
+    }
+    if call.tool == "read_web_page" || call.tool == "inspect_dom" { return mc_ok(mc_mode_str(mode)) }
+    if call.tool == "list_sessions" { return mc_ok(mc_list(app)) }
+    if call.tool == "new_session" {
+        let win_id: u64 = 0u64
+        for w in 0..app.wins.len() {
+            let id = app.wins[w].model.win_id
+            if !app.wins[w].model.is_quick && (win_id == 0u64 || id == app.focused_win_id) { win_id = id }
+        }
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return mc_no("No window is open.") }
+        if !call.folder.is_empty() && !mc_is_folder(call.folder) { return mc_no("That folder does not exist or cannot be opened.") }
+        let cmd: str = call.command.clone()
+        if !call.agent.is_empty() {
+            cmd = ""
+            for a in 0..FT_AGENTS.len() { if FT_AGENTS[a].key == call.agent { cmd = FT_AGENTS[a].command.clone() } }
+            if cmd.is_empty() { return mc_no("Unknown agent.") }
+        }
+        let gid: Option<u64> = .None
+        if !call.group.is_empty() {
+            for g in 0..app.wins[wi].model.groups.len() {
+                if app.wins[wi].model.groups[g].name.eq_ignore_ascii_case(call.group) { gid = .Some(app.wins[wi].model.groups[g].id) }
+            }
+            if gid is .None { gid = .Some(ft_add_group(mut app.wins[wi].model, ch_sanitize_title(call.group))) }
+        }
+        let .Some(pane) = ft_open_session(mut app, win_id, gid, call.folder, ch_sanitize_title(call.name), mux, now_ns) else { return mc_no("Could not start a shell.") }
+        if !cmd.is_empty() { ft_type(mut app, win_id, pane, "${cmd}\r", mux) }
+        bt_set_toast(mut app, win_id, "${who} opened a session", now_ns)
+        return mc_ok(mc_session_id(win_id, ly_tab_raw(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active].id)))
+    }
+    let .Some((w, t)) = mc_find(app, call.session) else { return mc_no("No session ${call.session}. Use list_sessions.") }
+    let win_id = app.wins[w].model.win_id
+    if call.tool == "focus_session" {
+        ft_show_window(mut app, win_id)
+        bt_handle_msg(mut app, win_id, .SelectTab(t), mux, now_ns)
+        return mc_ok("Focused.")
+    }
+    let .Some(pi) = bt_find_pane_idx(app.wins[w].model.panes.view_of(), app.wins[w].model.ws.tabs[t].focused) else { return mc_no("That session has no terminal.") }
+    if call.tool == "read_session" { return mc_ok(mc_read(app.wins[w].model.panes[pi].state.term, call.lines)) }
+    if call.tool == "send_keys" {
+        if !app.wins[w].model.panes[pi].running { return mc_no("That session has exited.") }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(call.text)
+        app.wins[w].model.panes[pi].ft.last_input_ns = now_ns
+        bt_send_pty_bytes(mut app, app.wins[w].model.panes[pi].mux_id, move raw, mux)
+        return mc_ok("Sent.")
+    }
+    if call.tool == "send_to_session" {
+        if !app.wins[w].model.panes[pi].running { return mc_no("That session has exited.") }
+        // The terminal wraps the text as a paste when the program asked for it, so new lines in it do not submit early.
+        let bytes = app.wins[w].model.panes[pi].state.term.encode_paste(call.text)
+        if call.enter { bytes.push_byte('\r') }
+        let label = ft_session_label(app.wins[w].model, t)
+        bt_send_pty_bytes(mut app, app.wins[w].model.panes[pi].mux_id, move bytes, mux)
+        bt_set_toast(mut app, win_id, "${who} typed in ${ch_truncate_utf8(label, 30u64)}", now_ns)
+        return mc_ok("Sent.")
+    }
+    mc_no("Unknown tool.")
+}
+
+/// Serves waiting AI-tool calls without ever blocking a frame.
+priv fn mc_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let path = mc_socket_path(app.cfg_store.path)
+    let want = app.cfg.mcp != .Off && !path.is_empty() && !app.is_headless
+    if !want {
+        if app.mcp.listener is .Some(_) { mc_stop(mut app.mcp) }
+        app.mcp.failed = false
+        return
+    }
+    if app.mcp.listener is .None {
+        if app.mcp.failed { return }
+        mc_start(mut app.mcp, path)
+    }
+    let arrived: Vec<std.os.Fd> = Vec.new<std.os.Fd>()
+    if app.mcp.listener is .Some(listener) {
+        for _ in 0..8u64 {
+            let got: Option<std.os.Fd> = try {
+                let fd = std.os.accept_nonblocking(listener)?
+                .Some(move fd)
+            } catch { std.os.Errno { .. } => .None }
+            if move got is .Some(fd) { arrived.push(move fd) } else { break }
+        }
+    }
+    for fd in move arrived {
+        app.mcp.peers.push(McPeer { fd: move fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), sent: 0u64, since_ns: now_ns })
+    }
+    let i: u64 = 0u64
+    while i < app.mcp.peers.len() {
+        let done = now_ns.saturating_sub(app.mcp.peers[i].since_ns) > MC_PEER_TTL_NS
+        if app.mcp.peers[i].output.len() == 0u64 && !done {
+            let chunk: Vec<u8> = Vec.filled<u8>(16_384u64, 0u8)
+            for _ in 0..32u64 {
+                let n: Option<u64> = try { .Some(std.os.recv(app.mcp.peers[i].fd, mut chunk.items.slice_mut(0u64, 16_384u64))?) } catch { std.os.Errno { code } => {
+                    if code != std.os.EAGAIN { done = true }
+                    .None
+                } }
+                let .Some(count) = n else { break }
+                if count == 0u64 { done = true; break }
+                app.mcp.peers[i].input.push_bytes(chunk.view_of()[0u64..count])
+            }
+            let raw = app.mcp.peers[i].input.view_of()
+            if raw.len() > MC_MAX_REQUEST { done = true }
+            if raw.len() > 0u64 && raw[raw.len() - 1u64] == '\n' {
+                let call: Option<McCall> = try { .Some(std.json.decode_bytes<McCall>(raw)?) } catch { std.json.Bad { .. } => .None }
+                let mode = app.cfg.mcp
+                let reply: McReply = match call { .Some(c) => if !app.mcp.auth.is_empty() && !rm_key_ok(app.mcp.auth, c.auth) { mc_no("Wrong key.") } else { mc_execute(mut app, c, mode, "An AI tool", mux, now_ns) }, .None => mc_no("Bad request.") }
+                app.mcp.peers[i].output.push_str(std.json.encode(reply))
+                done = false
+            }
+        }
+        while !done && app.mcp.peers[i].sent < app.mcp.peers[i].output.len() {
+            let from = app.mcp.peers[i].sent
+            let wrote: Option<u64> = try { .Some(std.os.send(app.mcp.peers[i].fd, app.mcp.peers[i].output.view_of()[from..app.mcp.peers[i].output.len()])?) } catch { std.os.Errno { code } => {
+                if code != std.os.EAGAIN { done = true }
+                .None
+            } }
+            let .Some(count) = wrote else { break }
+            app.mcp.peers[i].sent += count
+        }
+        if app.mcp.peers[i].output.len() > 0u64 && app.mcp.peers[i].sent >= app.mcp.peers[i].output.len() { done = true }
+        if done {
+            if move app.mcp.peers.try_remove(i) is .Some(peer) {
+                let McPeer { fd, .. } = move peer
+                std.os.close_quiet(move fd)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Everything Fruit Terminal does once per main-loop pass.
+priv fn ft_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { FtMacSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    mc_tick(mut app, mux, now_ns)
+    rm_tick(mut app, mux, now_ns)
+    ft_move_displays(mut app)
+    if app.deck.asked.len() > 0u64 {
+        let asked = std.mem.replace(mut app.deck.asked, Vec.new<(u64, str)>())
+        for (w, path) in move asked { ft_open_tool(mut app, w, "open --here", path, ft_file_title(path), mux, now_ns) }
+    }
+    if app.deck.expand is .Some((id, by_title)) {
+        app.deck.expand = .None
+        ft_expand_window(mut app, id, by_title)
+    }
+    ft_run_due(mut app, mux, now_ns)
+    if app.deck.last_sample_ns == 0u64 || now_ns.saturating_sub(app.deck.last_sample_ns) >= FT_SAMPLE_NS {
+        app.deck.last_sample_ns = now_ns
+        ft_sample_all(mut app, now_ns)
+        for w in 0..app.wins.len() {
+            if !(app.wins[w].model.overlay is .Rename { .. }) { ft_prune_model(mut app.wins[w].model) }
+        }
+        let clicked: Option<str> = try { ui.desktop.poll_notification_click()? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None }
+        if clicked is .Some(id) && id.starts_with("ft-") {
+            for w in 0..app.wins.len() {
+                for p in 0..app.wins[w].model.panes.len() {
+                    let pane = app.wins[w].model.panes[p].id
+                    if "ft-${app.wins[w].model.win_id}-${ly_pane_raw(pane)}" != id { continue }
+                    if ly_find_pane(app.wins[w].model.ws, pane) is .Some(loc) {
+                        let win_id = app.wins[w].model.win_id
+                        ft_show_window(mut app, win_id)
+                        bt_handle_msg(mut app, win_id, .SelectTab(loc.tab_idx), mux, now_ns)
+                    }
+                    return
+                }
+            }
+        }
+    }
+    if now_ns.saturating_sub(app.deck.last_save_ns) >= FT_SAVE_NS {
+        app.deck.last_save_ns = now_ns
+        ft_save_session(mut app)
+    }
+}
+
+priv fn ft_prune_model(mut m: BtWinModel) {
+    let before = m.groups.len()
+    let groups = std.mem.replace(mut m.groups, Vec.new<FtGroup>())
+    ft_prune_groups(m.ws, mut groups)
+    m.groups = move groups
+    if m.groups.len() != before { m.dirty = true }
+}
+
+/// Runs once before the first window opens.
+priv fn ft_begin(mut app: BtApp) needs { FtMacSys, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    app.deck.tz_secs = sm_tz_offset(std.time.wall_ns() / 1_000_000_000i64)
+    let args = sm_args(std.os.current_pid().to_i32())
+    if args.len() > 0u64 { app.deck.exe = args[0].clone() }
+    if app.is_headless || app.is_demo { return }
+    sm_stay_awake()
+    app.deck.agents = ft_find_agents(app.home)
+    app.deck.open_key = rm_load_key_at("${ss_dir_of(app.cfg_store.path)}/open.key")
+    // Files here hold folder names and settings: keep them private to this account.
+    let dir = ss_dir_of(app.cfg_store.path)
+    if !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+        sm_make_private(dir, 0o700)
+    }
+    if cio_read_text_bounded(app.cfg_store.path, "") is .Ok(text) { let _ = ss_backup(app.cfg_store.path, text, ft_stamp(app)) }
+}

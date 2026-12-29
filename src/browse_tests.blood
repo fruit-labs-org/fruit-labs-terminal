@@ -1,0 +1,59 @@
+namespace fruit
+
+test "browser input: mouse, wheel, keys, paste and cut-off sequences" {
+    assert br_input(b"\x1b[<0;101;41M", false) == (.Some(BrInput.Mouse { x: 100u32, y: 40u32, button: 0u32, mods: 0u32, up: false, moved: false }), 12u64)
+    assert br_input(b"\x1b[<0;101;41m", false).0 is .Some(.Mouse { up: true, .. })
+    assert br_input(b"\x1b[<35;5;6M", false).0 is .Some(.Mouse { moved: true, button: 3u32, .. })
+    assert br_input(b"\x1b[<65;5;6M", false).0 is .Some(.Wheel { dy: 1i32, dx: 0i32, .. })
+    assert br_input(b"\x1b[1;3D", false).0 == .Some(br_named("ArrowLeft", 37u32, 1u32))
+    assert br_input(b"\x1b[200~hi\nyou\x1b[201~x", false) == (.Some(BrInput.Paste("hi\nyou")), 18u64)
+    assert br_input(b"\x1b[200~hi", false).1 == 0u64
+    assert br_input(b"\x1b[<0;10", false).1 == 0u64
+    assert br_input(b"\x1b", false).1 == 0u64
+    assert br_input(b"\x1b", true).0 == .Some(br_named("Escape", 27u32, 0u32))
+    assert br_input(b"\xc3\xa9", false) == (.Some(BrInput.Text("é")), 2u64)
+    assert br_input(b"\xc3", false).1 == 0u64
+    assert br_input(b"\x11", false).0 == .Some(BrInput.Ctrl('q'))
+}
+
+test "the address bar tells sites, files and searches apart" {
+    assert br_address("example.com") == "https://example.com"
+    assert br_address("localhost:3000/a") == "http://localhost:3000/a"
+    assert br_address("file:///tmp/a.pdf") == "file:///tmp/a.pdf"
+    assert br_address("  ") == "about:blank"
+    assert br_address("how to cook rice?") == "https://duckduckgo.com/?q=how%20to%20cook%20rice%3F"
+    assert br_address("javascript:alert(1)").starts_with("https://duckduckgo.com/")
+    assert br_percent("/a b/é#1.pdf", true) == "/a%20b/%C3%A9%231.pdf"
+}
+
+test "a page cannot fake protocol fields through its title" {
+    let msg = "{\"method\":\"Target.targetInfoChanged\",\"params\":{\"targetInfo\":{\"targetId\":\"A\",\"title\":\"x\\\",\\\"url\\\":\\\"evil\",\"url\":\"https://ok.example/\"}}}"
+    assert br_str(msg, "url") == .Some("https://ok.example/")
+    assert br_str(msg, "title") == .Some("x\",\"url\":\"evil")
+    assert br_str(msg, "none") is .None
+    assert br_num("{\"sessionId\":42,\"x\":\"y\"}", "sessionId") == .Some(42u64)
+    let v = BrView { note: "a\u{1b}[31mb", cols: 40u32 }
+    assert wb_find(br_bar(v), "[31mb") is .Some(_) && wb_find(br_bar(v), "\u{1b}[31mb") is .None
+}
+
+test "clicks map to page points at any zoom" {
+    let v = BrView { cell_w: 16.0, cell_h: 32.0, scale: 2u32, cols: 100u32, rows: 41u32 }
+    assert br_page_size(v) == (800u32, 640u32)
+    assert br_page_point(v, 200u32, 20u32) is .None
+    assert br_page_point(v, 200u32, 132u32) == .Some((100u32, 50u32))
+    v.zoom = 7u64
+    assert br_page_size(v) == (400u32, 320u32)
+    assert br_page_point(v, 200u32, 132u32) == .Some((50u32, 25u32))
+}
+
+test "open picks how to show a file and never passes control codes on" {
+    assert op_kind("/a/B.PNG", []) is .Picture
+    assert op_kind("/a/song.mp3", []) is .Page && op_kind("/a/x.pdf", []) is .Page
+    assert op_kind("/a/x.docx", []) is .Document
+    assert op_kind("/a/x.rs", b"fn main() {}\n") is .Text
+    assert op_kind("/a/x.bin", b"\x00\x01\x02") is .Other
+    assert op_text(b"a\x1b]52;c;x\x07b\r\nc\td") == "a]52;c;xb\nc\td"
+    assert op_fit(4000u32, 2000u32, 1000u32, 900u32) == (1000u32, 500u32)
+    assert op_fit(10u32, 10u32, 1000u32, 900u32) == (10u32, 10u32)
+    assert op_hex(b"AB\x00") == "41 42 00                                         AB.\n"
+}

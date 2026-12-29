@@ -1,0 +1,11 @@
+name: Something is wrong
+description: Tell us what broke
+body:
+  - type: textarea
+    attributes: { label: What happened, and what did you expect? }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Your system, placeholder: "macOS 27, Windows 11, Ubuntu 24.04 with Wayland…" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Version, description: "fruit-terminal --version" }

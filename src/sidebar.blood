@@ -1,0 +1,854 @@
+/// Fruit Terminal's own views: the session sidebar, Mission Control, the rename sheet and the
+/// Sessions and Backup settings pages (`namespace fruit`). Drawing only; every click is a `BtMsg`.
+namespace fruit
+
+priv const FT_ROW_H: f32 = 46.0
+priv const FT_GROUP_H: f32 = 28.0
+priv const FT_MIN_WIN_W: f32 = 560.0
+priv const FT_CARD_W: f32 = 320.0
+priv const FT_CARD_LINES: u64 = 8u64
+
+/// What one session shows, rolled up from all of its panes.
+priv struct FtRow {
+    status: FtStatus,
+    agent: Option<u64>,
+    fg_name: str,
+    cwd: str,
+    cpu_pct: f32,
+    rss: u64,
+    panes: u64,
+    /// Something runs here that will end, so a spinner turns.
+    spins: bool = false,
+}
+
+priv fn ft_side_w(m: BtWinModel) -> f32 {
+    if !m.show_side || m.is_quick || !std.f32.is_finite(m.win_w) || m.win_w < FT_MIN_WIN_W { return 0.0 }
+    std.f32.min(m.cfg.sidebar_width, std.f32.floor(m.win_w * 0.45))
+}
+
+/// Width of the slim sidebar that shows only icons and status dots.
+priv const FT_SLIM_W: f32 = 60.0
+priv const FT_SIDE_MIN: f32 = 180.0
+priv const FT_SIDE_MAX: f32 = 420.0
+
+/// The sidebar width for an edge dragged to `x`. Anything too narrow for names becomes the slim one.
+priv fn ft_side_snap(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x < 130.0 { return FT_SLIM_W }
+    std.f32.min(std.f32.max(std.f32.round(x), FT_SIDE_MIN), FT_SIDE_MAX)
+}
+
+/// Whether a point is on the edge that resizes the sidebar.
+priv fn ft_on_side_edge(m: BtWinModel, x: f32, y: f32) -> bool {
+    let side = ft_side_w(m)
+    side > 0.0 && y >= bt_chrome_bar_height(m) && x >= side - 4.0 && x < side + 4.0
+}
+
+/// Whether a point belongs to the window chrome (tab bar or sidebar) instead of a terminal.
+priv fn ft_in_chrome(m: BtWinModel, x: f32, y: f32) -> bool {
+    let bar_h = bt_chrome_bar_height(m)
+    if bar_h > 0.0 && y < bar_h { return true }
+    let side = ft_side_w(m)
+    side > 0.0 && x < side
+}
+
+priv fn ft_rank(s: FtStatus) -> u64 {
+    match s {
+        .Attention => 6u64,
+        .Working => 5u64,
+        .Running => 4u64,
+        .Done => 3u64,
+        .Ready => 2u64,
+        .Exited => 1u64,
+        .Shell => 0u64,
+    }
+}
+
+priv fn ft_row(m: BtWinModel, tab: LyTab) -> FtRow {
+    let row = FtRow { status: .Shell, agent: .None, fg_name: "", cwd: "", cpu_pct: 0.0, rss: 0u64, panes: 0u64 }
+    let first = true
+    for i in 0..m.panes.len() {
+        if ly_find_pane_in_tab(tab, m.panes[i].id) is .None { continue }
+        let p = m.panes[i].ft
+        row.panes += 1u64
+        row.cpu_pct += p.cpu_pct
+        row.rss += p.rss
+        let focused = m.panes[i].id == tab.focused
+        if (p.status is .Working) || (p.status is .Running && !p.full && p.ask != .Prompt) { row.spins = true }
+        if focused { row.cwd = m.panes[i].cwd.clone() }
+        if first || ft_rank(p.status) > ft_rank(row.status) {
+            row.status = p.status
+            row.fg_name = p.fg_name.clone()
+        }
+        if p.agent is .Some(a) && (focused || (row.agent is .None)) { row.agent = .Some(a) }
+        first = false
+    }
+    row
+}
+
+priv fn ft_status_text(row: FtRow) -> str {
+    match row.status {
+        .Attention => "Needs you",
+        .Working => "Working",
+        .Done => "Done",
+        .Ready => "Ready",
+        .Running => if row.fg_name.is_empty() { "Running" } else { row.fg_name.clone() },
+        .Exited => "Exited",
+        .Shell => "Idle",
+    }
+}
+
+priv fn ft_status_color(pal: ChPalette, s: FtStatus) -> ui.Color {
+    match s {
+        .Attention => ch_tone(pal, 0xFFB020, 0xC27400),
+        .Working => ch_tone(pal, 0x4E9BFF, 0x1A6BFF),
+        .Running => ch_tone(pal, 0x9AA3B5, 0x6B7385),
+        .Done => ch_tone(pal, 0x3DDC68, 0x1E9E3E),
+        .Ready => ch_tone(pal, 0x5FCB7A, 0x2B8F47),
+        .Exited => ch_tone(pal, 0xF0525F, 0xC41E3A),
+        .Shell => ch_muted(pal).with_alpha(0.45),
+    }
+}
+
+priv fn ft_group_color(g: FtGroup) -> ui.Color {
+    ui.Color.from_rgb(FT_COLORS[g.color % FT_COLORS.len()], 1.0)
+}
+
+/// Lettered tile that identifies an agent at a glance, or a prompt glyph for a plain shell.
+priv fn ft_mark(mut v: ui.View<BtMsg>, pal: ChPalette, agent: Option<u64>, size: f32) {
+    match agent {
+        .Some(a) => ft_letter(mut v, pal, FT_AGENTS[a % FT_AGENTS.len()].mark, ui.Color.from_rgb(FT_AGENTS[a % FT_AGENTS.len()].color, 1.0), size),
+        .None => ft_letter(mut v, pal, ">", ch_muted(pal), size),
+    }
+}
+
+priv fn ft_letter(mut v: ui.View<BtMsg>, pal: ChPalette, glyph: str, ink: ui.Color, size: f32) {
+    let scale: f32 = if glyph.len() > 1u64 { 0.42 } else { 0.50 }
+    v.row("mark", ui.Box {
+        w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center,
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: size * 0.30, bg: .Some(ink.with_alpha(if pal.is_dark { 0.18 } else { 0.14 })),
+        }),
+    }) { mut v =>
+        v.decorative()
+        v.text("g", glyph, v.style(ui.Style {
+            color: .Some(ink), font: ui.Font.aligned(size * scale, ui.FACE_SEMIBOLD, .Center), text_trim: .Cap,
+        }))
+    }
+}
+
+priv fn ft_draw_group(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, gi: u64) {
+    let base = sidebar_fill(pal)
+    let id = m.groups[gi].id
+    let count = ft_group_count(m.ws, id)
+    let waiting: u64 = 0u64
+    for t in 0..m.ws.tabs.len() {
+        if m.ws.tabs[t].group == id && ft_leads(m.ws, t) && ft_session_row(m, t).status == .Attention { waiting += 1u64 }
+    }
+    let hovered = v.hover_within(v.scope_id().child("g").index(id))
+    v.row_at("g", id, ui.Box {
+        h: .Fixed { pt: FT_GROUP_H }, gap: 6.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0),
+        style: v.style(ui.Style { corners: .Squircle, radius: 7.0, ..press_fills(pal, base, .Idle) }),
+    }) { mut v =>
+        v.on_click(BtMsg.ToggleGroup(id))
+        v.describe_label("Group ${m.groups[gi].name}")
+        ch_symbol(mut v, if m.groups[gi].collapsed { "chevron.right" } else { "chevron.down" }, 12.0, 8.5, ch_muted(pal))
+        ch_dot(mut v, "dot", 8.0, ft_group_color(m.groups[gi]))
+        v.text_box("name", ch_truncate_utf8(m.groups[gi].name, 26u64), .Fill, .Hug,
+            ch_text_style(mut v, ch_quiet(pal), 11.5, ui.FACE_SEMIBOLD))
+        if hovered {
+            ch_bar_button(mut v, "color", pal, "paintpalette", "Change group color", .CycleGroupColor(id), 20.0, 10.5, base, ch_muted(pal))
+            ch_bar_button(mut v, "ren", pal, "pencil", "Rename group", .RenameGroup(id), 20.0, 10.5, base, ch_muted(pal))
+            ch_bar_button(mut v, "add", pal, "plus", "New session in group", .NewInGroup(id), 20.0, 11.0, base, ch_muted(pal))
+        } else if waiting > 0u64 {
+            v.text("wait", "${waiting}", ch_text_style(mut v, ft_status_color(pal, .Attention), 11.0, ui.FACE_SEMIBOLD))
+        } else {
+            v.text("count", "${count}", ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn ft_draw_session(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, ti: u64, side: f32) {
+    let base = sidebar_fill(pal)
+    let row = ft_session_row(m, ti)
+    let (start, end) = ft_span(m.ws, ti)
+    let raw = ly_tab_raw(m.ws.tabs[ti].id)
+    let active = m.ws.active >= start && m.ws.active < end
+    let hovered = v.hover_within(v.scope_id().child("s").index(raw))
+    let label = ft_session_label(m, ti)
+    let chars = (std.f32.max(40.0, side - 104.0) / 6.9).to_u64()
+    let folder = ft_folder(row.cwd, m.home)
+    let status = ft_status_text(row)
+    let count: str = if end - start > 1u64 { "  ·  ${end - start} tabs" } else { "" }
+    let sub: str = if folder.is_empty() || folder == label { "${status}${count}" } else { "${status}${count}  ·  ${folder}" }
+    let ink = ft_status_color(pal, row.status)
+    let fills = press_fills(pal, base, if active { .Selected } else { .Idle })
+    v.row_at("s", raw, ui.Box {
+        h: .Fixed { pt: FT_ROW_H }, gap: 9.0, align: .Center,
+        pad: ui.Insets { left: 9.0, top: 0.0, right: 8.0, bottom: 0.0 },
+        style: v.style(ui.Style { corners: .Squircle, radius: 9.0, ..fills }),
+    }) { mut v =>
+        v.on_click(BtMsg.SelectTab(ft_session_tab(m.ws, ti)))
+        v.describe(ch_selection(active), "")
+        v.describe_label("${label}, ${status}")
+        ft_mark(mut v, pal, row.agent, 26.0)
+        v.col("txt", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.text("t", ch_truncate_utf8(label, chars), ch_text_style(mut v, if active { ch_ink(pal) } else { ch_quiet(pal) }, 12.5,
+                if active || row.status == .Attention { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }))
+            v.row("sub", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                ft_draw_state(mut v, row, ink, 6.0)
+                v.text("w", ch_truncate_utf8(sub, chars), ch_text_style(mut v,
+                    if row.status is .Attention | .Done { ink } else { ch_muted(pal) }, 10.5, ui.FACE_REGULAR))
+            }
+        }
+        if hovered {
+            ch_bar_button(mut v, "ren", pal, "pencil", "Rename session", .RenameSession(raw), 20.0, 10.5, base, ch_muted(pal))
+            ch_bar_button(mut v, "x", pal, "xmark", "Close session", .CloseSession(ti), 20.0, 9.0, base, ch_muted(pal))
+        } else if m.cfg.show_usage && row.rss > 0u64 {
+            v.col("use", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                v.decorative()
+                v.text("mem", ft_fmt_bytes(row.rss), ch_text_style(mut v, ch_muted(pal), 10.0, ui.FACE_REGULAR))
+                v.text("cpu", if row.cpu_pct >= 1.0 { ft_fmt_cpu(row.cpu_pct) } else { " " },
+                    ch_text_style(mut v, if row.cpu_pct >= 80.0 { ft_status_color(pal, .Attention) } else { ch_muted(pal) }, 10.0, ui.FACE_REGULAR))
+            }
+        } else if ft_session_place(m.ws, ti) < 9u64 && (m.platform is .MacOs) {
+            v.text("key", "⌘${ft_session_place(m.ws, ti) + 1u64}", ch_text_style(mut v, ch_muted(pal), 10.5, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// Session name: your own name first, then the agent, then what the shell reports.
+priv fn ft_session_label(m: BtWinModel, ti: u64) -> str {
+    if m.ws.tabs[ti].title is .Some(t) && !t.is_empty() { return bt_tab_label(m, m.ws.tabs[ti], ti) }
+    if ft_row(m, m.ws.tabs[ti]).agent is .Some(a) { return FT_AGENTS[a % FT_AGENTS.len()].name.clone() }
+    bt_tab_label(m, m.ws.tabs[ti], ti)
+}
+
+/// One session in the slim sidebar: its icon with a status dot.
+priv fn ft_draw_slim_session(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, ti: u64) {
+    let base = sidebar_fill(pal)
+    let row = ft_session_row(m, ti)
+    let (start, end) = ft_span(m.ws, ti)
+    let active = m.ws.active >= start && m.ws.active < end
+    v.row_at("s", ly_tab_raw(m.ws.tabs[ti].id), ui.Box {
+        h: .Fixed { pt: 40.0 }, gap: 3.0, align: .Center, justify: .Center,
+        style: v.style(ui.Style { corners: .Squircle, radius: 9.0, ..press_fills(pal, base, if active { .Selected } else { .Idle }) }),
+    }) { mut v =>
+        v.on_click(BtMsg.SelectTab(ft_session_tab(m.ws, ti)))
+        v.describe(ch_selection(active), "")
+        v.describe_label("${ft_session_label(m, ti)}, ${ft_status_text(row)}")
+        ft_mark(mut v, pal, row.agent, 26.0)
+        ft_draw_state(mut v, row, ft_status_color(pal, row.status), 6.0)
+    }
+}
+
+priv fn ft_draw_slim(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    let base = sidebar_fill(pal)
+    v.col("head", ui.Box { align: .Center, gap: 2.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        ch_bar_button(mut v, "wide", pal, "sidebar.left", "Widen sidebar", .ShrinkSidebar, 28.0, 13.0, base, ch_muted(pal))
+        ch_bar_button(mut v, "ov", pal, "square.grid.2x2", "Mission Control", .OpenOverview, 28.0, 12.5, base, ch_muted(pal))
+        ch_bar_button(mut v, "new", pal, "plus", "New session", .NewSession, 28.0, 13.0, base, ch_muted(pal))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 10.0 } }) { mut v =>
+        for gi in 0..m.groups.len() {
+            let id = m.groups[gi].id
+            v.row_at("g", id, ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(BtMsg.ToggleGroup(id))
+                v.describe_label("Group ${m.groups[gi].name}")
+                ch_dot(mut v, "dot", 8.0, ft_group_color(m.groups[gi]))
+            }
+            if m.groups[gi].collapsed { continue }
+            for ti in 0..m.ws.tabs.len() {
+                if m.ws.tabs[ti].group == id && ft_leads(m.ws, ti) { ft_draw_slim_session(mut v, m, pal, ti) }
+            }
+        }
+    }
+}
+
+priv fn ft_draw_sidebar(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, side: f32) {
+    let base = sidebar_fill(pal)
+    v.row("ft_side", ui.Box { w: .Fixed { pt: side }, h: .Fill }) { mut v =>
+        v.col("in", ui.Box {
+            w: .Fill, h: .Fill,
+            style: v.style(ui.Style { bg: .Some(if pal.translucent { base.with_alpha(0.55) } else { base }), clip_children: true }),
+        }) { mut v =>
+            if side < FT_SIDE_MIN && m.cfg.sidebar_width < FT_SIDE_MIN { ft_draw_slim(mut v, m, pal) } else {
+            v.row("head", ui.Box {
+                h: .Fixed { pt: 38.0 }, align: .Center, gap: 2.0,
+                pad: ui.Insets { left: 14.0, top: 4.0, right: 8.0, bottom: 0.0 },
+            }) { mut v =>
+                v.text_box("t", "Sessions", .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD))
+                ch_bar_button(mut v, "slim", pal, "sidebar.left", "Shrink sidebar", .ShrinkSidebar, 26.0, 12.5, base, ch_muted(pal))
+                ch_bar_button(mut v, "ov", pal, "square.grid.2x2", "Mission Control", .OpenOverview, 26.0, 12.5, base, ch_muted(pal))
+                ch_bar_button(mut v, "grp", pal, "folder.badge.plus", "New group", .NewGroup, 26.0, 12.5, base, ch_muted(pal))
+                ch_bar_button(mut v, "new", pal, "plus", "New session", .NewSession, 26.0, 13.0, base, ch_muted(pal))
+            }
+            let find: str = match ft_find_text(m) { .Some(t) => t.trim().clone(), .None => "" }
+            ft_draw_find(mut v, m, pal)
+            let top = std.num.min(m.pinned.unwrap_or(0u64), m.groups.len().saturating_sub(1u64))
+            if find.is_empty() && m.groups.len() > 0u64 {
+                // The title of the group you are in stays here while its sessions scroll below it.
+                v.col("pin", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 2.0 } }) { mut v => ft_draw_group(mut v, m, pal, top) }
+            }
+            v.scroll("list", ui.Box {
+                h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 2.0, right: 8.0, bottom: 10.0 },
+            }) { mut v =>
+                let shown = 0u64
+                for gi in 0..m.groups.len() {
+                    if !find.is_empty() {
+                        // While searching, a plain list of what matches.
+                        for ti in 0..m.ws.tabs.len() {
+                            if m.ws.tabs[ti].group == m.groups[gi].id && ft_leads(m.ws, ti) && ft_span_matches(m, ti, find) { ft_draw_session(mut v, m, pal, ti, side); shown += 1u64 }
+                        }
+                        continue
+                    }
+                    if gi > 0u64 {
+                        v.row_at("gap", gi, ui.Box { h: .Fixed { pt: 6.0 } }) { v => v.decorative() }
+                        ft_draw_group(mut v, m, pal, gi)
+                    }
+                    if m.groups[gi].collapsed { continue }
+                    for ti in 0..m.ws.tabs.len() {
+                        if m.ws.tabs[ti].group == m.groups[gi].id && ft_leads(m.ws, ti) { ft_draw_session(mut v, m, pal, ti, side) }
+                    }
+                }
+                if !find.is_empty() && shown == 0u64 {
+                    v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 10.0) }) { mut v => v.text("t", "No session matches", ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_REGULAR)) }
+                }
+            }
+            ch_hairline_h(mut v, "line", pal, 0.12)
+            v.col("foot", ui.Box { gap: 6.0, pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 8.0 } }) { mut v =>
+                ft_draw_shortcuts(mut v, m, pal, base, side)
+                let cpu: f32 = 0.0
+                let mem: u64 = 0u64
+                for i in 0..m.panes.len() {
+                    cpu += m.panes[i].ft.cpu_pct
+                    mem += m.panes[i].ft.rss
+                }
+                v.row("sumline", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                    v.text_box("sum", "CPU ${ft_fmt_cpu(cpu)}   Memory ${ft_fmt_bytes(mem)}", .Fill, .Hug,
+                        ch_text_style(mut v, ch_muted(pal), 10.5, ui.FACE_REGULAR))
+                    if !m.edit_shortcuts { ch_bar_button(mut v, "pen", pal, "pencil", "Edit shortcuts", .EditShortcuts, 20.0, 10.5, base, ch_muted(pal)) }
+                }
+            }
+            }
+        }
+        v.rect("edge", ui.Box {
+            w: .Fixed { pt: HAIRLINE_PT }, h: .Fill, style: v.style(ui.Style { bg: .Some(divider_color(pal)) }),
+        })
+        v.decorative()
+    }
+}
+
+/// Always visible while typing goes to more than one terminal, so it can never surprise anyone.
+priv fn ft_draw_broadcast(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    if !m.broadcast || m.ws.active >= m.ws.tabs.len() { return }
+    let ink = ft_status_color(pal, .Attention)
+    let n = ft_group_count(m.ws, m.ws.tabs[m.ws.active].group)
+    v.col("ft_cast", ui.Box { h: .Fill, align: .End, pad: ui.Insets.all(10.0), style: v.style(ui.Style {
+        border: .Some(ink), border_w: 2.0,
+    }) }) { mut v =>
+        v.row("pill", ui.Box {
+            w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(11.0, 0.0),
+            style: v.style(ui.Style { bg: .Some(ink), corners: .Capsule }),
+        }) { mut v =>
+            v.text("t", "Typing in ${n} sessions", ch_text_style(mut v, ui.Color.from_rgb(0x1A1200, 1.0), 11.5, ui.FACE_SEMIBOLD))
+        }
+    }
+}
+
+priv fn ft_overview_cols(m: BtWinModel) -> u64 {
+    std.num.max(1u64, (std.f32.max(0.0, m.win_w - 48.0) / (FT_CARD_W + 14.0)).to_u64())
+}
+
+/// Last non-empty lines of a terminal, oldest first.
+priv fn ft_tail(term: vt.Terminal, want: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let r = term.size().rows
+    while r > 0u64 && out.len() < want {
+        r -= 1u64
+        let line = term.row_text(r)
+        if out.len() > 0u64 || !line.trim().is_empty() { out.push(ch_truncate_utf8(line.trim_end(), 52u64)) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn ft_draw_card(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, ti: u64, w: f32, picked: bool) {
+    let row = ft_row(m, m.ws.tabs[ti])
+    let ink = ft_status_color(pal, row.status)
+    let edge = if picked { ch_accent(pal, 1.0) } else { rim_color(pal, 0.04, 0.14) }
+    v.col_ix(ti, ui.Box {
+        w: .Fixed { pt: w }, h: .Fixed { pt: 206.0 }, gap: 9.0, pad: ui.Insets.all(12.0),
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: 13.0, clip_children: true, bg: .Some(ch_bg(pal, 1.0)),
+            hover_bg: .Some(tinted(pal, ch_bg(pal, 1.0), 0.05, 0.03)),
+            border: .Some(edge), border_w: if picked { 2.0 } else { 1.0 },
+        }),
+    }) { mut v =>
+        v.on_click(BtMsg.OverviewPick(ti))
+        v.describe(ch_selection(picked), "")
+        v.describe_label("${ft_session_label(m, ti)}, ${ft_status_text(row)}")
+        v.row("top", ui.Box { h: .Fixed { pt: 24.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.decorative()
+            ft_mark(mut v, pal, row.agent, 22.0)
+            v.text_box("t", ch_truncate_utf8(ft_session_label(m, ti), 26u64), .Fill, .Hug,
+                ch_text_style(mut v, ch_ink(pal), 12.5, ui.FACE_SEMIBOLD))
+            ft_draw_state(mut v, row, ink, 7.0)
+            v.text("s", ch_truncate_utf8(ft_status_text(row), 14u64), ch_text_style(mut v, ink, 11.0, ui.FACE_MEDIUM))
+        }
+        v.col("tail", ui.Box { h: .Fill, gap: 3.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.decorative()
+            if bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[ti].focused) is .Some(pi) {
+                let lines = ft_tail(m.panes[pi].state.term, FT_CARD_LINES)
+                let st = v.style(ui.Style { color: .Some(ch_quiet(pal)), font: ui.Font.sized(9.5, ui.FACE_MONO) })
+                for i in 0..lines.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: 12.0 } }) { mut v =>
+                        v.text("l", if lines[i].is_empty() { " " } else { lines[i] }, st)
+                    }
+                }
+            }
+        }
+        v.text("foot", "${ft_folder(row.cwd, m.home)}   ${ft_fmt_cpu(row.cpu_pct)}   ${ft_fmt_bytes(row.rss)}",
+            ch_text_style(mut v, ch_muted(pal), 10.5, ui.FACE_REGULAR))
+    }
+}
+
+/// The tabs Mission Control shows, in order.
+priv fn ft_overview_list(m: BtWinModel, find: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let want = find.trim()
+    for gi in 0..m.groups.len() {
+        for t in 0..m.ws.tabs.len() {
+            if m.ws.tabs[t].group == m.groups[gi].id && (want.is_empty() || ft_session_matches(m, t, want)) { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn ft_draw_card_title(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, gi: u64) {
+    ch_dot(mut v, "dot", 9.0, ft_group_color(m.groups[gi]))
+    v.text("t", m.groups[gi].name, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD))
+}
+
+priv fn ft_draw_overview(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, selected: u64, find: str) {
+    let cols = ft_overview_cols(m)
+    let w = std.f32.min(460.0, (m.win_w - 48.0 - (cols - 1u64).to_f32() * 14.0) / cols.to_f32())
+    let shown = ft_overview_list(m, find)
+    let ground = sidebar_fill(pal)
+    v.stack("ft_ov", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ground) }) }) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: bt_chrome_bar_height(m), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 8.0 } }) { mut v =>
+                v.row("find", ui.Box {
+                    w: .Fixed { pt: std.f32.min(420.0, std.f32.max(120.0, m.win_w - 48.0)) }, h: .Fixed { pt: 32.0 }, gap: 7.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+                    style: v.style(ui.Style { corners: .Squircle, radius: 9.0, clip_children: true, bg: .Some(tinted(pal, sidebar_fill(pal), 0.05, 0.04)), border: .Some(ch_accent(pal, 1.0)), border_w: 1.0 }),
+                }) { mut v =>
+                    v.describe_label("Search sessions")
+                    ch_symbol(mut v, "magnifyingglass", 14.0, 11.5, ch_muted(pal))
+                    v.row("typed", ui.Box { w: .Hug, h: .Hug, gap: 1.5, align: .Center }) { mut v =>
+                        if !find.is_empty() { v.text("q", ui.tokens.fit(find, 44u64, .Left), ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR)) }
+                        v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 15.0 }, style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)), corners: .Capsule }) })
+                    }
+                    if find.is_empty() { v.text("hint", "Search sessions", ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR)) }
+                }
+            }
+            let first: Option<u64> = .None
+            for gi in 0..m.groups.len() { if first is .None { for i in 0..shown.len() { if m.ws.tabs[shown[i]].group == m.groups[gi].id { first = .Some(gi); break } } } }
+            let top = m.pinned_card.unwrap_or(first.unwrap_or(0u64))
+            if first is .Some(_) && top < m.groups.len() {
+                v.row("pin", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v => ft_draw_card_title(mut v, m, pal, top) }
+            }
+                v.scroll("cards", ui.Box {
+                    h: .Fill, gap: 12.0, pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 28.0 },
+                }) { mut v =>
+                    for gi in 0..m.groups.len() {
+                        let members: Vec<u64> = Vec.new<u64>()
+                        for i in 0..shown.len() { if m.ws.tabs[shown[i]].group == m.groups[gi].id { members.push(shown[i]) } }
+                        if members.len() == 0u64 { continue }
+                        if first != .Some(gi) {
+                            v.row_at("name", gi, ui.Box { h: .Fixed { pt: 26.0 }, gap: 8.0, align: .Center }) { mut v => ft_draw_card_title(mut v, m, pal, gi) }
+                        }
+                        let at: u64 = 0u64
+                        while at < members.len() {
+                            v.row_at("r", gi * 1000u64 + at, ui.Box { h: .Hug, gap: 14.0 }) { mut v =>
+                                for k in at..std.num.min(at + cols, members.len()) {
+                                    ft_draw_card(mut v, m, pal, members[k], w, members[k] == selected)
+                                }
+                            }
+                            at += cols
+                        }
+                    }
+                    if shown.len() == 0u64 { v.text("none", "No session matches", ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR)) }
+                }
+        }
+    }
+}
+
+priv fn ft_draw_rename(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, target: FtRename, text: str) {
+    let heading: str = match target {
+        .Session(_) => "Rename session",
+        .Group(_) => "Rename group",
+        .Web(false) => "Read a web page",
+        .Web(true) => "Inspect a web page",
+        .Browse => "Web address or search",
+        .File => "Open a file",
+        .Server => "Server: user@host or user@host:port",
+        .Find => "Search sessions",
+        .EditShortcut(_) => "Edit shortcut: Name = command",
+        .Shortcut => "New shortcut: Name = command",
+        .Automation => "Name = command, or Name = every 30m: command",
+    }
+    let action: str = if target is .Web(_) | .Browse | .File { "Open" } else if target is .Server { "Connect" } else if target is .Automation | .Shortcut | .EditShortcut(_) { "Save" } else { "Rename" }
+    v.stack("ft_ren", ch_scrim_box(mut v, pal, FillStep { dark: 0.60, light: 0.26 })) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("shadow", ch_shadow_box(mut v, pal, ch_clamp_dim(m.win_w, 360.0), .Hug)) { mut v =>
+                v.col("card", ui.Box { gap: 14.0, pad: ui.Insets.all(18.0), style: ch_sheet_style(mut v, pal) }) { mut v =>
+                    v.describe_dialog()
+                    v.describe_label(heading)
+                    v.text("h", heading, ch_text_style(mut v, ch_ink(pal), 15.0, ui.FACE_SEMIBOLD))
+                    v.row("field", ui.Box {
+                        h: .Fixed { pt: 34.0 }, gap: 1.5, align: .Center, pad: ui.Insets.xy(10.0, 0.0),
+                        style: v.style(ui.Style {
+                            corners: .Squircle, radius: 8.0, clip_children: true, bg: .Some(ch_bg(pal, 1.0)),
+                            border: .Some(ch_accent(pal, 1.0)), border_w: 1.5,
+                        }),
+                    }) { mut v =>
+                        v.text("q", ui.tokens.fit(text, 36u64, .Left), ch_text_style(mut v, ch_ink(pal), 14.0, ui.FACE_REGULAR))
+                        v.rect("caret", ui.Box {
+                            w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 17.0 },
+                            style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)), corners: .Capsule }),
+                        })
+                        v.decorative()
+                    }
+                    v.row("act", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                        draw_small_button(mut v, pal, "Cancel", "Cancel", .CloseOverlay)
+                        draw_small_button(mut v, pal, action, action, .RenameAccept)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ft_settings_sessions(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    v.col("side", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Sidebar")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "show", pal, "Show the session sidebar", m.cfg.sidebar, .ToggleSidebar)
+            ch_inset_divider(mut v, "d1", pal)
+            ch_settings_stepper(mut v, "width", pal, "Width", "${m.cfg.sidebar_width.to_u64()} pt", .StepSidebar(-1i32), .StepSidebar(1i32))
+            ch_inset_divider(mut v, "d2", pal)
+            ch_settings_toggle(mut v, "usage", pal, "Show CPU and memory for each session", m.cfg.show_usage, .ToggleUsage)
+        }
+    }
+    v.col("agents", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Coding agents")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "notify", pal, "Notify me when an agent needs me", m.cfg.agent_notify, .ToggleAgentNotify)
+        }
+    }
+    v.col("restore", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "When Fruit Terminal opens")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            ch_settings_toggle(mut v, "restore", pal, "Reopen my windows, groups and folders", m.cfg.restore_session, .ToggleRestore)
+            ch_inset_divider(mut v, "d1", pal)
+            ch_settings_toggle(mut v, "resume", pal, "Also resume the agents that were running", m.cfg.resume_agents, .ToggleResume)
+        }
+    }
+}
+
+priv fn ft_settings_backup(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    v.col("make", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Backups of your settings")
+        v.col("rows", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: v.style(card_style(pal)) }) { mut v =>
+            v.text_box("why", "A copy is saved each time Fruit Terminal opens with changed settings, and before every restore. The last ${SS_KEEP_BACKUPS} are kept.",
+                .Fill, .Hug, v.style(ui.Style { color: .Some(ch_quiet(pal)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }))
+            v.row("act", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                draw_small_button(mut v, pal, "Show folder", "Show backup folder", .RevealBackups)
+                draw_small_button(mut v, pal, "Back up now", "Back up settings now", .BackupNow)
+            }
+        }
+    }
+    v.col("have", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Restore")
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            if m.backups.len() == 0u64 {
+                v.row("none", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0) }) { mut v =>
+                    v.text("t", "No backups yet", ch_text_style(mut v, ch_muted(pal), 12.5, ui.FACE_REGULAR))
+                }
+            }
+            for i in 0..m.backups.len() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0) }) { mut v =>
+                    v.text_box("t", ss_backup_label(m.backups[i]), .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 12.5, ui.FACE_REGULAR))
+                    draw_small_button(mut v, pal, "Restore", "Restore ${ss_backup_label(m.backups[i])}", .RestoreBackup(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn ft_accent_row(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    v.col("accent", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Accent color")
+        v.row("rows", ui.Box { gap: 10.0, h: .Fixed { pt: 48.0 }, align: .Center, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0), style: v.style(card_style(pal)) }) { mut v =>
+            for i in 0..FT_COLORS.len() {
+                let on = ft_accent_index(m.cfg.accent) == i
+                v.row_ix(i, ui.Box {
+                    w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 },
+                    style: v.style(ui.Style {
+                        corners: .Circle, bg: .Some(ui.Color.from_rgb(FT_COLORS[i], 1.0)),
+                        border: .Some(if on { ch_ink(pal) } else { ui.Color.clear() }), border_w: 2.5,
+                    }),
+                }) { mut v =>
+                    v.on_click(BtMsg.SetAccent(i))
+                    v.describe(ch_selection(on), "")
+                    v.describe_label(FT_ACCENTS[i])
+                }
+            }
+        }
+    }
+}
+
+/// One button per coding agent found on this computer and per shortcut of the person's own, then "+".
+priv fn ft_draw_shortcuts(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, base: ui.Color, side: f32) {
+    let list = ft_shortcuts(m)
+    if m.edit_shortcuts {
+        ft_draw_shortcut_list(mut v, m, pal, base, side, list.view_of())
+        return
+    }
+    let all = list.len() + 1u64
+    let fit = std.num.max(((side - 24.0 + 6.0) / 36.0).to_u64(), 1u64)
+    let at = 0u64
+    while at < all {
+        v.row_ix(at, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            for i in at..std.num.min(at + fit, all) {
+                v.row_ix(i, ui.Box {
+                    w: .Hug, h: .Hug, pad: ui.Insets.all(2.0),
+                    style: v.style(ui.Style { corners: .Squircle, radius: 10.0, ..press_fills(pal, base, .Idle) }),
+                }) { mut v =>
+                    if i < list.len() {
+                        v.on_click(BtMsg.Launch(list[i]))
+                        v.describe_label("Start ${ft_shortcut_name(m.cfg, list[i])}")
+                        ft_shortcut_mark(mut v, m, pal, list[i], 26.0)
+                    } else {
+                        v.on_click(BtMsg.NewShortcut)
+                        v.describe_label("New shortcut")
+                        ft_letter(mut v, pal, "+", ch_muted(pal), 26.0)
+                    }
+                }
+            }
+        }
+        at += fit
+    }
+}
+
+/// The shortcuts one below the other, to change them, take them away or bring them back.
+priv fn ft_draw_shortcut_list(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, base: ui.Color, side: f32, list: [u64]) {
+    v.row("ed_head", ui.Box { h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("t", "Shortcuts", .Fill, .Hug, ch_text_style(mut v, ch_quiet(pal), 11.5, ui.FACE_SEMIBOLD))
+        ch_bar_button(mut v, "add", pal, "plus", "New shortcut", .NewShortcut, 22.0, 11.5, base, ch_muted(pal))
+        draw_small_button(mut v, pal, "Done", "Done editing shortcuts", .EditShortcuts)
+    }
+    let hidden: Vec<u64> = Vec.new<u64>()
+    for i in 0..m.cfg.agents.len() { if m.cfg.agents[i].action.is_empty() { hidden.push(FT_CUSTOM_AGENT + i) } }
+    let rows = list.len() + hidden.len()
+    let chars = (std.f32.max(40.0, side - 108.0) / 6.9).to_u64()
+    v.scroll("ed_list", ui.Box { h: .Fixed { pt: std.f32.min(rows.to_f32() * 32.0, 224.0) }, gap: 2.0 }) { mut v =>
+        for i in 0..rows {
+            let gone = i >= list.len()
+            let k = if gone { hidden[i - list.len()] } else { list[i] }
+            let name = ft_shortcut_name(m.cfg, k)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 30.0 }, gap: 7.0, align: .Center }) { mut v =>
+                ft_shortcut_mark(mut v, m, pal, k, 22.0)
+                v.text_box("n", ch_truncate_utf8(name, chars), .Fill, .Hug, ch_text_style(mut v, if gone { ch_muted(pal) } else { ch_ink(pal) }, 12.0, ui.FACE_REGULAR))
+                if gone {
+                    ch_bar_button(mut v, "back", pal, "plus", "Bring back ${name}", .DropShortcut(k), 22.0, 11.0, base, ch_muted(pal))
+                } else {
+                    ch_bar_button(mut v, "ed", pal, "pencil", "Edit ${name}", .EditShortcut(k), 22.0, 11.0, base, ch_muted(pal))
+                    ch_bar_button(mut v, "rm", pal, "xmark", "Remove ${name}", .DropShortcut(k), 22.0, 9.5, base, ch_muted(pal))
+                }
+            }
+        }
+    }
+}
+
+/// The agent that comes with the app under this name.
+priv fn ft_agent_named(name: str) -> Option<u64> {
+    for a in 0..FT_AGENTS.len() { if FT_AGENTS[a].name == name { return .Some(a) } }
+    .None
+}
+
+priv fn ft_shortcut_name(cfg: BtConfig, k: u64) -> str {
+    if k < FT_AGENTS.len() { FT_AGENTS[k].name.clone() }
+    else if k >= FT_CUSTOM_AGENT && k - FT_CUSTOM_AGENT < cfg.agents.len() { cfg.agents[k - FT_CUSTOM_AGENT].chord.clone() }
+    else { "" }
+}
+
+/// What the shortcut buttons start: agents found on this computer, then your own. An entry of
+/// yours with the name of an agent takes its place, and an empty one hides it.
+priv fn ft_shortcuts(m: BtWinModel) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..std.num.min(m.agents_ready.len(), 6u64) {
+        let taken = false
+        for j in 0..m.cfg.agents.len() { if m.cfg.agents[j].chord == FT_AGENTS[m.agents_ready[i]].name { taken = true } }
+        if !taken { out.push(m.agents_ready[i]) }
+    }
+    for j in 0..m.cfg.agents.len() { if !m.cfg.agents[j].action.is_empty() { out.push(FT_CUSTOM_AGENT + j) } }
+    out
+}
+
+priv fn ft_shortcut_mark(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette, k: u64, size: f32) {
+    let name = ft_shortcut_name(m.cfg, k)
+    if ft_agent_named(name) is .Some(a) { ft_mark(mut v, pal, .Some(a), size) }
+    else { ft_letter(mut v, pal, ft_initials(name), ui.Color.from_rgb(FT_COLORS[k % FT_COLORS.len()], 1.0), size) }
+}
+
+/// Up to two letters for a shortcut button: "Dev server" is DS, "Tests" is TE.
+priv fn ft_initials(name: str) -> str {
+    let out = ""
+    let start = true
+    let count = 0u64
+    for c in name.chars() {
+        if c == ' ' || c == '-' || c == '_' { start = true; continue }
+        if start && count < 2u64 { out.push_char(c); count += 1u64 }
+        start = false
+    }
+    if count != 1u64 { return std.text.ascii_upper_str(out) }
+    // One word: its first two letters.
+    let two = ""
+    let k = 0u64
+    for c in name.chars() { if k < 2u64 && c != ' ' { two.push_char(c); k += 1u64 } }
+    std.text.ascii_upper_str(two)
+}
+
+/// What is typed in the sidebar's search box, while it is open.
+priv fn ft_find_text(m: BtWinModel) -> Option<str> {
+    match m.overlay { .Rename { target: .Find, text } => .Some(text.clone()), _ => .None }
+}
+
+/// Every word must appear in the session's name, group, folder, program or state.
+priv fn ft_session_matches(m: BtWinModel, ti: u64, find: str) -> bool {
+    let row = ft_row(m, m.ws.tabs[ti])
+    let agent: str = if row.agent is .Some(a) { FT_AGENTS[a % FT_AGENTS.len()].name.clone() } else { "" }
+    let all = std.text.lower("${ft_session_label(m, ti)} ${ft_group_name(m, m.ws.tabs[ti].group)} ${row.cwd} ${agent} ${ft_status_text(row)}")
+    let wanted = std.text.lower(find)
+    for word in std.text.split(wanted, " ") { if !word.is_empty() && !all.contains(word) { return false } }
+    true
+}
+
+/// The first session a search finds, in the order they are listed.
+priv fn ft_first_match(m: BtWinModel, find: str) -> Option<u64> {
+    for gi in 0..m.groups.len() {
+        for ti in 0..m.ws.tabs.len() {
+            if m.ws.tabs[ti].group == m.groups[gi].id && ft_session_matches(m, ti, find) { return .Some(ti) }
+        }
+    }
+    .None
+}
+
+priv fn ft_draw_find(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    let open = ft_find_text(m)
+    v.row("findwrap", ui.Box { h: .Hug, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+        v.row("find", ui.Box {
+            w: .Fill, h: .Fixed { pt: 28.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0),
+            style: v.style(ui.Style {
+                corners: .Squircle, radius: 8.0, clip_children: true, bg: .Some(tinted(pal, sidebar_fill(pal), 0.05, 0.04)),
+                border: .Some(if open is .Some(_) { ch_accent(pal, 1.0) } else { rim_color(pal, 0.06, 0.10) }), border_w: 1.0,
+            }),
+        }) { mut v =>
+            v.on_click(BtMsg.SearchSessions)
+            v.describe_label("Search sessions")
+            ch_symbol(mut v, "magnifyingglass", 13.0, 10.5, ch_muted(pal))
+            if open is .Some(t) {
+                if !t.is_empty() { v.text("q", ui.tokens.fit(t, 22u64, .Left), ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_REGULAR)) }
+                v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)), corners: .Capsule }) })
+            } else {
+                v.text("hint", "Search sessions", ch_text_style(mut v, ch_muted(pal), 12.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
+
+/// While searching, a click beside the sidebar ends the search.
+priv fn ft_draw_find_backdrop(mut v: ui.View<BtMsg>, m: BtWinModel) {
+    v.row("ft_ren", ui.Box.fill()) { mut v =>
+        v.col("side", ui.Box { w: .Fixed { pt: ft_side_w(m) }, h: .Fill }) { v => v.decorative() }
+        v.stack("rest", ui.Box { w: .Fill, h: .Fill }) { mut v => ch_backdrop(mut v, .CloseOverlay) }
+    }
+}
+
+/// The group (by place) whose title has scrolled out above its sessions.
+priv fn ft_pinned_group(m: BtWinModel, scene: ui.Scene<BtMsg>) -> Option<u64> {
+    if !m.show_side || m.cfg.sidebar_width < FT_SIDE_MIN { return .None }
+    let wrap = ui.key("bt_root").child("bt_main").child("ft_body").child("ft_side").child("in")
+    let list = scene.rect_of(wrap.child("list"))?
+    let found: Option<u64> = .None
+    for gi in 0..m.groups.len() {
+        if scene.rect_of(wrap.child("list").child("g").index(m.groups[gi].id)) is .Some(r) && r.y + r.h * 0.5 < list.y { found = .Some(gi) }
+    }
+    found
+}
+
+/// The group (by place) whose title has scrolled out of Mission Control above its cards.
+priv fn ft_pinned_card(m: BtWinModel, scene: ui.Scene<BtMsg>) -> Option<u64> {
+    if !(m.overlay is .Overview { .. }) { return .None }
+    let list = ui.key("bt_root").child("ft_ov").child("page").child("cards")
+    let area = scene.rect_of(list)?
+    let found: Option<u64> = .None
+    for gi in 0..m.groups.len() {
+        if scene.rect_of(list.child("name").index(gi)) is .Some(r) && r.y + r.h * 0.5 < area.y { found = .Some(gi) }
+    }
+    found
+}
+
+/// One session's tabs taken together: the most urgent state, and what all of them use.
+priv fn ft_session_row(m: BtWinModel, ti: u64) -> FtRow {
+    let (start, end) = ft_span(m.ws, ti)
+    let row = ft_row(m, m.ws.tabs[start])
+    for i in start + 1u64..end {
+        let next = ft_row(m, m.ws.tabs[i])
+        row.cpu_pct += next.cpu_pct
+        row.rss += next.rss
+        row.panes += next.panes
+        if next.spins { row.spins = true }
+        if ft_rank(next.status) > ft_rank(row.status) { row.status = next.status; row.fg_name = next.fg_name.clone() }
+        if row.agent is .None { row.agent = next.agent }
+    }
+    row
+}
+
+/// A session is found by any of its tabs.
+priv fn ft_span_matches(m: BtWinModel, ti: u64, find: str) -> bool {
+    let (start, end) = ft_span(m.ws, ti)
+    for i in start..end { if ft_session_matches(m, i, find) { return true } }
+    false
+}
+
+/// The place of a session in the sidebar, counted from 0.
+priv fn ft_session_place(ws: LyWorkspace, ti: u64) -> u64 {
+    let n = 0u64
+    for i in 1u64..ti + 1u64 { if ft_leads(ws, i) { n += 1u64 } }
+    n
+}
+
+/// The tabs in the top bar as first and count: one session's while the sidebar is open, else all.
+priv fn ft_strip_tabs(m: BtWinModel) -> (u64, u64) {
+    if ft_side_w(m) <= 0.0 || m.ws.active >= m.ws.tabs.len() { return (0u64, m.ws.tabs.len()) }
+    let (start, end) = ft_span(m.ws, m.ws.active)
+    (start, end - start)
+}
+
+/// Cmd+1 to 9 pick a session as the sidebar numbers them, and 9 the last one.
+priv fn ft_key_action(m: BtWinModel, action: BtAction) -> BtAction {
+    if action is .SelectTab(n) && ft_side_w(m) > 0.0 {
+        if ft_nth_session(m.ws, n) is .Some(ti) { return .SelectTab(ft_session_tab(m.ws, ti)) }
+        if n == 8u64 && m.ws.tabs.len() > 0u64 { return .SelectTab(ft_session_tab(m.ws, m.ws.tabs.len() - 1u64)) }
+        return .SelectTab(1_000_000u64)
+    }
+    action
+}
+
+/// The mark beside a session: a spinner while something runs, otherwise a dot in the state's colour.
+priv fn ft_draw_state(mut v: ui.View<BtMsg>, row: FtRow, ink: ui.Color, size: f32) {
+    if row.spins && !(row.status is .Attention) { ui.kit.spinner(mut v, "spin", size + 4.0, ink) } else { ch_dot(mut v, "st", size, ink) }
+}

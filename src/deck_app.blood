@@ -1,0 +1,447 @@
+/// Runtime side of the session deck (`namespace fruit`): sampling processes, notifications, agent
+/// launching, saving and restoring workspaces, and moving windows between displays.
+namespace fruit
+
+priv const FT_SAMPLE_NS: u64 = 1_000_000_000u64
+priv const FT_QUIET_SAMPLE_NS: u64 = 5_000_000_000u64
+priv const FT_SAVE_NS: u64 = 4_000_000_000u64
+priv const FT_CUSTOM_AGENT: u64 = 100u64
+priv const FT_SETTLE_NS: u64 = 3_000_000_000u64
+
+@derive(Copy)
+priv struct FtDisplayMove {
+    win_id: u64,
+    steps: u64,
+}
+
+priv struct FtDeck {
+    last_sample_ns: u64 = 0u64,
+    last_save_ns: u64 = 0u64,
+    saved: str = "",
+    known: Vec<i32> = [],
+    moves: Vec<FtDisplayMove> = [],
+    badge: u64 = 0u64,
+    /// Seconds east of UTC, for backup names in local time.
+    tz_secs: i64 = 0i64,
+    /// Unfocused in every window: notifications are only useful then.
+    away: bool = false,
+    exe: str = "fruit-terminal",
+    /// Shows that a request to open a file came from this account.
+    open_key: str = "",
+    /// Files that `open` asked a tab for, with their window.
+    asked: Vec<(u64, str)> = [],
+    agents: Vec<u64> = [],
+    /// What each planned command did last, for this run of the app.
+    jobs: Vec<AuJob> = [],
+    started: bool = false,
+    /// A window to fill the screen with, and whether the top bar was double-clicked.
+    expand: Option<(u64, bool)> = .None,
+    job_check_ns: u64 = 0u64,
+}
+
+priv fn ft_pane_seen(m: BtWinModel, pane: PaneId) -> bool {
+    m.is_focused && bt_pane_in_active_tab(m.ws, pane)
+}
+
+/// Looking at a session clears its "needs you" mark, and the redraw that follows is not agent work.
+priv fn ft_mark_seen(mut m: BtWinModel, now_ns: u64) {
+    for i in 0..m.panes.len() {
+        if !bt_pane_in_active_tab(m.ws, m.panes[i].id) { continue }
+        m.panes[i].ft.last_input_ns = now_ns
+        if m.is_focused { ft_look(mut m.panes[i].ft) }
+    }
+}
+
+/// You have seen it: green and "needs you" end, unless it still waits for an answer.
+priv fn ft_look(mut p: FtPane) {
+    p.rang = false
+    if (p.status is .Done) || (p.status is .Attention && p.ask != .Answer) {
+        p.status = if p.agent is .Some(_) { .Ready } else if p.fg_pid != p.shell_pid { .Running } else { .Shell }
+    }
+}
+
+/// Looks at the bottom of the screen once it has stopped changing.
+priv fn ft_read_ask(mut p: FtPane, term: vt.Terminal) {
+    p.full = term.is_alt_screen()
+    if p.frames != p.still_at { p.still_at = p.frames; p.still = 0u64; p.ask = .Nothing; return }
+    if p.still >= 2u64 { return }
+    p.still += 1u64
+    if p.still < 2u64 || (p.agent is .None && p.full) { return }
+    let lines: Vec<str> = Vec.new<str>()
+    let r = term.size().rows
+    let want: u64 = if p.agent is .Some(_) { 14u64 } else { 1u64 }
+    while r > 0u64 && lines.len() < want {
+        r -= 1u64
+        let line = term.row_text(r)
+        if !line.trim().is_empty() { lines.push(line) }
+    }
+    // The shell itself can ask too (`read`), but only plain wording counts there: any prompt may end in a colon.
+    p.ask = ft_asks(lines.view_of(), (p.agent is .Some(_)) || p.fg_pid == p.shell_pid)
+}
+
+/// A bell or notification from a session you are not looking at means it wants you.
+priv fn ft_flag_attention(mut m: BtWinModel, pi: u64) {
+    if pi >= m.panes.len() || ft_pane_seen(m, m.panes[pi].id) { return }
+    m.panes[pi].ft.rang = true
+}
+
+/// Matches new terminal shells to panes. Both are created in order, so start time settles it.
+priv fn ft_claim_shells(mut app: BtApp, table: SmTable) needs { FtMacSys } {
+    let open: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    for w in 0..app.wins.len() {
+        for p in 0..app.wins[w].model.panes.len() {
+            let e_mux = app.wins[w].model.panes[p].mux_id
+            if e_mux != 0u64 && app.wins[w].model.panes[p].running && app.wins[w].model.panes[p].ft.shell_pid == 0i32 {
+                open.push((e_mux, w, p))
+            }
+        }
+    }
+    if open.len() == 0u64 { return }
+    open.sort_by { a, b => a.0.cmp(b.0) }
+    let kids: Vec<SmProc> = Vec.new<SmProc>()
+    let alive = sm_children_in(table, std.os.current_pid().to_i32())
+    for pid in alive {
+        if app.deck.known.contains(pid) { continue }
+        if sm_proc_in(table, pid) is .Some(proc) && proc.has_tty { kids.push(proc) }
+    }
+    kids.sort_by { a, b => a.started.cmp(b.started) }
+    // A shell that already ended would shift the match, so line the newest ones up.
+    let skip = if kids.len() > open.len() { kids.len() - open.len() } else { 0u64 }
+    for i in 0..std.num.min(open.len(), kids.len()) {
+        let (_, w, p) = open[i]
+        app.wins[w].model.panes[p].ft.shell_pid = kids[i + skip].pid
+        app.deck.known.push(kids[i + skip].pid)
+    }
+    let k: u64 = 0u64
+    while k < app.deck.known.len() {
+        if alive.contains(app.deck.known[k]) { k += 1u64 } else { let _ = app.deck.known.try_remove(k) }
+    }
+}
+
+/// Refreshes one pane. Returns whether anything the user can see changed.
+priv fn ft_sample_pane(mut p: FtPane, table: SmTable, alive: bool, seen: bool, now_ns: u64) -> bool needs { FtMacSys } {
+    let before = p.status
+    let old_cpu = p.cpu_pct
+    let old_rss = p.rss
+    let old_agent = p.agent
+    if alive && p.shell_pid != 0i32 {
+        if sm_proc_in(table, p.shell_pid) is .Some(shell) {
+            let fg = if shell.tty_pgid > 0i32 { shell.tty_pgid } else { p.shell_pid }
+            let changed = fg != p.fg_pid
+            if changed || now_ns.saturating_sub(p.fg_since_ns) < FT_SETTLE_NS {
+                let args = sm_args(fg)
+                p.agent = if fg == p.shell_pid { .None } else { ft_detect(args.view_of()) }
+                p.fg_name = if args.len() > 0u64 { ft_base_name(args[0]) } else { "" }
+                // Our own tools go by what they do.
+                if args.len() > 1u64 && p.fg_name.starts_with("fruit-") {
+                    p.fg_name = match args[1] { "browse" => "Browser", "open" => "File", "ssh" => "SSH", "read" | "dom" => "Web page", _ => p.fg_name.clone() }
+                }
+            }
+            if changed && fg != p.shell_pid { p.fg_since_ns = now_ns }
+            p.fg_pid = fg
+        }
+        // A quiet session is measured less often, so fifty idle ones cost almost nothing.
+        let quiet = !seen && p.cpu_pct == 0.0 && p.last_out_ns < p.sampled_ns
+        if !quiet || now_ns.saturating_sub(p.sampled_ns) >= FT_QUIET_SAMPLE_NS {
+            let use_now = sm_usage_in(table, p.shell_pid)
+            let dt = now_ns.saturating_sub(p.sampled_ns)
+            if p.sampled_ns != 0u64 && dt > 0u64 {
+                p.cpu_pct = std.f32.floor((use_now.cpu_ns.saturating_sub(p.last_cpu_ns).to_f64() * 100.0 / dt.to_f64()).to_f32() + 0.5)
+            }
+            p.last_cpu_ns = use_now.cpu_ns
+            p.sampled_ns = now_ns
+            // Tiny changes are not worth a redraw.
+            let gap = if use_now.rss > p.rss { use_now.rss - p.rss } else { p.rss - use_now.rss }
+            if gap > p.rss / 32u64 { p.rss = use_now.rss }
+        }
+    } else {
+        p.cpu_pct = 0.0
+        if !alive { p.rss = 0u64 }
+    }
+    p.status = ft_next_status(p, alive, now_ns, seen)
+    p.status != before || p.cpu_pct != old_cpu || p.rss != old_rss || p.agent != old_agent
+}
+
+priv fn ft_notify(title: str, body: str, id: str) needs { ui.desktop.Host } {
+    let _ = try {
+        ui.desktop.notify(ui.desktop.Notification { title: title.clone(), body: body.clone(), identifier: .Some(id.clone()) })?
+        true
+    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false }
+}
+
+priv fn ft_sample_all(mut app: BtApp, now_ns: u64) needs { FtMacSys, ui.desktop.Host } {
+    let table = sm_table()
+    ft_claim_shells(mut app, table)
+    let waiting: u64 = 0u64
+    let away = true
+    for w in 0..app.wins.len() { if app.wins[w].model.is_focused { away = false } }
+    app.deck.away = away
+    for w in 0..app.wins.len() {
+        let changed = false
+        for i in 0..app.wins[w].model.panes.len() {
+            let id = app.wins[w].model.panes[i].id
+            let seen = ft_pane_seen(app.wins[w].model, id)
+            let was = app.wins[w].model.panes[i].ft.status
+            ft_read_ask(mut app.wins[w].model.panes[i].ft, app.wins[w].model.panes[i].state.term)
+            if seen && app.wins[w].model.panes[i].ft.rang { ft_look(mut app.wins[w].model.panes[i].ft) }
+            let alive = app.wins[w].model.panes[i].running
+            if ft_sample_pane(mut app.wins[w].model.panes[i].ft, table, alive, seen, now_ns) { changed = true }
+            let now = app.wins[w].model.panes[i].ft.status
+            if (now is .Attention | .Done) && !seen {
+                if now == .Attention { waiting += 1u64 }
+                if was != now && away && app.cfg.agent_notify && !app.is_headless {
+                    let who: str = match app.wins[w].model.panes[i].ft.agent {
+                        .Some(a) => "${FT_AGENTS[a % FT_AGENTS.len()].name} ${if now == .Done { "is done" } else { "needs you" }}",
+                        .None => if now == .Done { "A command finished" } else { "A command is waiting for you" },
+                    }
+                    let place = ft_folder(app.wins[w].model.panes[i].cwd, app.home)
+                    ft_notify(who, place, "ft-${app.wins[w].model.win_id}-${ly_pane_raw(id)}")
+                }
+            }
+        }
+        let shows = ft_side_w(app.wins[w].model) > 0.0
+        if (changed && shows) || app.wins[w].model.overlay is .Overview { .. } { app.wins[w].model.dirty = true }
+    }
+    if waiting != app.deck.badge && !app.is_headless {
+        app.deck.badge = waiting
+        let _ = try {
+            ui.desktop.set_dock_badge(if waiting == 0u64 { .None } else { .Some("${waiting}") })?
+            true
+        } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false }
+    }
+}
+
+/// The next session that wants you: this window first, then the others.
+priv fn ft_find_waiting(app: BtApp, win_id: u64) -> Option<(u64, u64)> {
+    let start = bt_find_win_idx(app.wins.view_of(), win_id).unwrap_or(0u64)
+    for hop in 0..app.wins.len() {
+        let w = (start + hop) % app.wins.len()
+        let n = app.wins[w].model.ws.tabs.len()
+        for t in 0..n {
+            let at = if hop == 0u64 { (app.wins[w].model.ws.active + 1u64 + t) % n } else { t }
+            if ft_row(app.wins[w].model, app.wins[w].model.ws.tabs[at]).status == .Attention {
+                return .Some((app.wins[w].model.win_id, at))
+            }
+        }
+    }
+    .None
+}
+
+priv fn ft_show_window(mut app: BtApp, win_id: u64) needs { ui.WindowHost } {
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        app.wins[wi].pending_show = false
+        app.wins[wi].sh.set_visible(true)
+        app.wins[wi].visible = true
+        app.wins[wi].model.dirty = true
+    }
+}
+
+priv fn ft_type(mut app: BtApp, win_id: u64, pane: PaneId, text: str, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    bt_send_pty_bytes(mut app, app.wins[wi].model.panes[pi].mux_id, move bytes, mux)
+}
+
+/// Every command, with this window's sessions first and your own agents from the config file.
+priv fn ft_palette_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> {
+    let out: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    if m.ws.tabs.len() > 1u64 {
+        for t in 0..m.ws.tabs.len() {
+            if t == m.ws.active { continue }
+            let group = ft_group_name(m, m.ws.tabs[t].group)
+            out.push(BtPaletteEntry { title: "${ft_session_label(m, t)}  ·  ${group}", category: "Go to session", shortcut: "", action: .SelectTab(t), theme_idx: .None })
+        }
+    }
+    for i in 0..m.cfg.agents.len() {
+        if m.cfg.agents[i].action.is_empty() { continue }
+        out.push(BtPaletteEntry { title: "Start ${m.cfg.agents[i].chord}", category: "Your shortcuts", shortcut: "", action: .LaunchAgent(FT_CUSTOM_AGENT + i), theme_idx: .None })
+    }
+    for i in 0..m.cfg.servers.len() {
+        out.push(BtPaletteEntry { title: "Connect to ${m.cfg.servers[i].chord}", category: "Your servers", shortcut: "", action: .OpenServer(i), theme_idx: .None })
+    }
+    for i in 0..m.cfg.automations.len() {
+        out.push(BtPaletteEntry { title: "Run ${m.cfg.automations[i].chord}", category: "Your automations", shortcut: "", action: .RunAutomation(i), theme_idx: .None })
+    }
+    for (list, base, what) in [(m.cfg.agents.view_of(), 0u64, "Shortcut"), (m.cfg.automations.view_of(), 1000u64, "Automation"), (m.cfg.servers.view_of(), 2000u64, "Server")] {
+        for i in 0..list.len() {
+            let verb: str = if list[i].action.is_empty() { "Bring Back" } else { "Remove" }
+            out.push(BtPaletteEntry { title: "${verb} ${what} ${list[i].chord}", category: "Saved", shortcut: "", action: .RemoveSaved(base + i), theme_idx: .None })
+        }
+    }
+    let all = km_palette_entries_for(m.platform, km)
+    for entry in move all { out.push(move entry) }
+    out
+}
+
+priv fn ft_agent_command(app: BtApp, idx: u64) -> str {
+    if idx < FT_AGENTS.len() { return FT_AGENTS[idx].command.clone() }
+    if idx >= FT_CUSTOM_AGENT && idx - FT_CUSTOM_AGENT < app.cfg.agents.len() {
+        return app.cfg.agents[idx - FT_CUSTOM_AGENT].action.clone()
+    }
+    ""
+}
+
+/// Sends typed bytes to the other sessions of the same group while broadcast is on.
+priv fn ft_broadcast(mut app: BtApp, win_id: u64, from: PaneId, bytes: std.bytes.Bytes, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !app.wins[wi].model.broadcast { return }
+    // Mouse reports carry positions that only make sense in the terminal under the pointer.
+    let raw = bytes.view_of()
+    if raw.len() >= 3u64 && raw[0] == 27u8 && raw[1] == '[' && (raw[2] == '<' || raw[2] == 'M') { return }
+    let active = app.wins[wi].model.ws.active
+    if active >= app.wins[wi].model.ws.tabs.len() { return }
+    let group = app.wins[wi].model.ws.tabs[active].group
+    let targets: Vec<u64> = Vec.new<u64>()
+    for p in 0..app.wins[wi].model.panes.len() {
+        let id = app.wins[wi].model.panes[p].id
+        if id == from || !app.wins[wi].model.panes[p].running { continue }
+        if ly_find_pane(app.wins[wi].model.ws, id) is .Some(loc) && app.wins[wi].model.ws.tabs[loc.tab_idx].group == group {
+            app.wins[wi].model.panes[p].ft.last_input_ns = std.u64.MAX
+            targets.push(app.wins[wi].model.panes[p].mux_id)
+        }
+    }
+    for mid in targets {
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(raw)
+        bt_send_pty_bytes(mut app, mid, move copy, mux)
+    }
+}
+
+/// Snapshot of one window. Node indexes are kept as they are in the layout arena.
+priv fn ft_capture_model(m: BtWinModel, place: Option<(f32, f32)>) -> SsWindow {
+    let out = SsWindow { w: m.win_w.to_f64(), h: m.win_h.to_f64(), active: m.ws.active }
+    if place is .Some((x, y)) {
+        out.placed = true
+        out.x = x.to_f64()
+        out.y = y.to_f64()
+    }
+    for i in 0..m.groups.len() {
+        out.groups.push(SsGroup { id: m.groups[i].id, name: m.groups[i].name.clone(), color: m.groups[i].color, collapsed: m.groups[i].collapsed })
+    }
+    for t in 0..m.ws.tabs.len() {
+        let tab = SsTab {
+            group: m.ws.tabs[t].group,
+            joined: !ft_leads(m.ws, t),
+            title: match m.ws.tabs[t].title { .Some(s) => s.clone(), .None => "" },
+            root: m.ws.tabs[t].root,
+        }
+        for n in 0..m.ws.tabs[t].nodes.len() {
+            match m.ws.tabs[t].nodes[n] {
+                .Leaf { pane } => {
+                    if pane == m.ws.tabs[t].focused { tab.focus = n }
+                    let leaf = SsNode {}
+                    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+                        leaf.cwd = m.panes[pi].cwd.clone()
+                        if m.panes[pi].ft.agent is .Some(a) { leaf.agent = FT_AGENTS[a % FT_AGENTS.len()].key.clone() }
+                    }
+                    tab.nodes.push(move leaf)
+                }
+                .Split { dir, ratio, first, second, .. } => {
+                    tab.nodes.push(SsNode { dir: if dir == .Horizontal { 1u64 } else { 2u64 }, ratio: ratio.to_f64(), first, second })
+                }
+            }
+        }
+        out.tabs.push(move tab)
+    }
+    out
+}
+
+/// Writes the workspace when it changed. The last window closing keeps the previous save.
+priv fn ft_save_session(mut app: BtApp) needs { ui.WindowHost, std.sys.Fs } {
+    if app.is_headless || app.is_demo || !app.cfg.restore_session || app.cfg_store.path.is_empty() { return }
+    let state = SsState {}
+    for w in 0..app.wins.len() {
+        if app.wins[w].model.is_quick || app.wins[w].model.ws.tabs.len() == 0u64 { continue }
+        state.windows.push(ft_capture_model(app.wins[w].model, app.wins[w].sh.panel_origin()))
+    }
+    if state.windows.len() == 0u64 { return }
+    let text = ss_encode(state)
+    if text != app.deck.saved && ss_save(app.cfg_store.path, text) { app.deck.saved = move text }
+}
+
+/// Folder of the first terminal under a saved node. Bounded, so a damaged file cannot loop.
+priv fn ft_first_leaf(tab: SsTab, start: u64) -> u64 {
+    let at = start
+    for _ in 0..64u64 {
+        if at >= tab.nodes.len() || tab.nodes[at].dir == 0u64 { return at }
+        at = tab.nodes[at].first
+    }
+    tab.nodes.len()
+}
+
+priv fn ft_leaf_cwd(tab: SsTab, start: u64) -> str {
+    let at = ft_first_leaf(tab, start)
+    if at < tab.nodes.len() { tab.nodes[at].cwd.clone() } else { "" }
+}
+
+/// Session name shown in notifications and to MCP clients.
+priv fn ft_label_for(app: BtApp, wi: u64, ti: u64) -> str { ft_session_label(app.wins[wi].model, ti) }
+
+priv fn ft_move_displays(mut app: BtApp) needs { FtMacSys, ui.WindowHost } {
+    if app.deck.moves.len() == 0u64 { return }
+    let screens = sm_displays()
+    let moves = std.mem.replace(mut app.deck.moves, Vec.new<FtDisplayMove>())
+    for mv in moves {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), mv.win_id) else { continue }
+        if screens.len() < 2u64 {
+            app.wins[wi].model.toast = "Only one display is connected"
+            app.wins[wi].toast_until_ns = app.deck.last_sample_ns.saturating_add(bt_TOAST_NS)
+            app.wins[wi].model.dirty = true
+            continue
+        }
+        let .Some((x, y)) = app.wins[wi].sh.panel_origin() else { continue }
+        let w = app.wins[wi].model.win_w
+        let h = app.wins[wi].model.win_h
+        let from = sm_display_of(screens.view_of(), x + w * 0.5, y + h * 0.5)
+        let to = (from + mv.steps) % screens.len()
+        let (nx, ny) = sm_move_origin(screens[from], screens[to], x, y, w, h)
+        let _ = app.wins[wi].sh.set_panel_origin(nx, ny)
+    }
+}
+
+/// Agents installed in the usual places. Apps started from Finder do not get your shell's `PATH`.
+priv fn ft_find_agents(home: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = ["${home}/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "${home}/.opencode/bin",
+        "${home}/.bun/bin", "${home}/.npm-global/bin", "${home}/.cargo/bin", "${home}/.volta/bin", "${home}/.claude/local"]
+    if std.sys.Env.var_non_empty("PATH") is .Some(path) {
+        for part in std.text.split(path, ":") {
+            if part.starts_with("/") { dirs.push(part.clone()) }
+        }
+    }
+    let out: Vec<u64> = Vec.new<u64>()
+    for i in 0..FT_AGENTS.len() {
+        for d in 0..dirs.len() {
+            if !(cio_stat_checked("${dirs[d]}/${FT_AGENTS[i].command}") is .Missing) {
+                out.push(i)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Local time as `2026-12-29_01-20-05`.
+priv fn ft_stamp(app: BtApp) -> str needs { std.sys.Clock } {
+    let secs = std.time.wall_ns() / 1_000_000_000i64 + app.deck.tz_secs
+    ft_format_stamp(secs)
+}
+
+priv fn ft_pad2(n: i64) -> str { if n < 10i64 { "0${n}" } else { "${n}" } }
+
+priv fn ft_format_stamp(secs: i64) -> str {
+    let days = secs / 86_400i64
+    let rem = secs % 86_400i64
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719_468i64
+    let era = z / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let mo = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = yoe + era * 400i64 + (if mo <= 2i64 { 1i64 } else { 0i64 })
+    "${y}-${ft_pad2(mo)}-${ft_pad2(d)}_${ft_pad2(rem / 3600i64)}-${ft_pad2(rem / 60i64 % 60i64)}-${ft_pad2(rem % 60i64)}"
+}

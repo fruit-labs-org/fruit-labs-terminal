@@ -1,0 +1,8 @@
+build/
+.DS_Store
+*.app
+*.dmg
+dist/
+MEMORY.md
+.wrangler/
+node_modules/

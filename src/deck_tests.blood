@@ -1,0 +1,180 @@
+namespace fruit
+
+priv const S: u64 = 1_000_000_000u64
+
+test "agents are found by program, script and versioned path, not by argument" {
+    assert ft_detect(["/Users/x/.local/share/claude/versions/2.1.0", "claude"]) == .Some(0u64)
+    assert ft_detect(["/opt/homebrew/bin/node", "node", "/opt/homebrew/bin/codex"]) == .Some(1u64)
+    assert ft_detect(["/usr/bin/python3.12", "python3", "/Users/x/.local/bin/aider"]) == .Some(6u64)
+    assert ft_detect(["/usr/bin/vim", "vim", "claude"]) is .None
+    assert ft_detect(["/opt/homebrew/bin/node", "node", "server.js"]) is .None
+    let none: [str; 0] = []
+    assert ft_detect(none) is .None
+}
+
+test "an agent works while it prints, then needs you if you were elsewhere" {
+    let p = FtPane { agent: .Some(0u64), shell_pid: 10i32, fg_pid: 20i32 }
+    let t: u64 = 100u64 * S
+    for _ in 0..20u64 {
+        ft_note_output(mut p, t)
+        t += S / 10u64
+    }
+    p.status = ft_next_status(p, true, t, false)
+    assert p.status == .Working
+    t += 3u64 * S
+    p.status = ft_next_status(p, true, t, false)
+    assert p.status == .Done
+    // It stays green until you look.
+    p.status = ft_next_status(p, true, t + 60u64 * S, false)
+    assert p.status == .Done
+    // A question on the screen calls for you instead, even while you look at it.
+    p.ask = .Question
+    assert ft_next_status(p, true, t + 60u64 * S, false) == .Attention
+    p.ask = .Answer
+    assert ft_next_status(p, true, t + 60u64 * S, true) == .Attention
+    p.ask = .Nothing
+    p.status = ft_next_status(p, true, t + 61u64 * S, true)
+    assert p.status == .Ready
+    p.status = ft_next_status(p, true, t + 62u64 * S, false)
+    assert p.status == .Ready
+}
+
+test "typing echo is not agent work, and finishing while watched is quiet" {
+    let p = FtPane { agent: .Some(1u64), shell_pid: 10i32, fg_pid: 20i32, status: .Ready }
+    let t: u64 = 50u64 * S
+    for _ in 0..40u64 {
+        p.last_input_ns = t
+        ft_note_output(mut p, t + S / 50u64)
+        t += S / 10u64
+    }
+    assert ft_next_status(p, true, t, true) == .Ready
+    p.status = .Working
+    assert ft_next_status(p, true, t + 9u64 * S, true) == .Ready
+}
+
+test "long commands call for you when done, short ones do not" {
+    let p = FtPane { shell_pid: 10i32, fg_pid: 30i32, fg_since_ns: 10u64 * S }
+    p.status = ft_next_status(p, true, 11u64 * S, false)
+    assert p.status == .Running
+    p.fg_pid = 10i32
+    assert ft_next_status(p, true, 12u64 * S, false) == .Shell
+    assert ft_next_status(p, true, 40u64 * S, false) == .Done
+    p.status = ft_next_status(p, true, 40u64 * S, true)
+    assert p.status == .Done && ft_next_status(p, true, 90u64 * S, true) == .Done
+    ft_look(mut p)
+    assert p.status == .Shell && ft_next_status(p, true, 91u64 * S, false) == .Shell
+    assert ft_next_status(p, false, 40u64 * S, true) == .Exited
+}
+
+test "tabs stay in sidebar order and groups are switched and pruned" {
+    let (ws, _) = ly_workspace_new()
+    for _ in 0..3u64 { let _ = ly_new_tab(mut ws) }
+    let groups: Vec<FtGroup> = [FtGroup { id: 0u64, name: "A" }, FtGroup { id: 7u64, name: "B" }, FtGroup { id: 9u64, name: "Empty" }]
+    ws.tabs[0].group = 7u64
+    ws.tabs[2].group = 7u64
+    let active = ws.tabs[ws.active].id
+    ft_sort_tabs(mut ws, groups.view_of())
+    assert ws.tabs[0].group == 0u64 && ws.tabs[1].group == 0u64
+    assert ws.tabs[2].group == 7u64 && ws.tabs[3].group == 7u64
+    assert ws.tabs[ws.active].id == active
+    let _ = ly_select_tab(mut ws, 0u64)
+    assert ft_neighbor_group_tab(ws, groups.view_of(), 1i64) == .Some(2u64)
+    assert ft_neighbor_group_tab(ws, groups.view_of(), -1i64) == .Some(2u64)
+    assert ft_next_group_id(groups.view_of()) == 10u64
+    ft_prune_groups(ws, mut groups)
+    assert groups.len() == 2u64 && groups[1].name == "B"
+}
+
+test "sizes, folders and local time stamps read well" {
+    assert ft_fmt_bytes(5_242_880u64) == "5 MB"
+    assert ft_fmt_bytes(1_610_612_736u64) == "1.5 GB"
+    assert ft_folder("/Users/x", "/Users/x") == "~"
+    assert ft_folder("/Users/x/app/", "/Users/x") == "app"
+    assert ft_format_stamp(0i64) == "1970-01-01_00-00-00"
+    assert ft_format_stamp(1_709_210_096i64) == "2024-02-29_12-34-56"
+    assert ss_backup_label("2024-02-29_12-34-56.toml") == "2024-02-29 12:34:56"
+    assert ss_backup_label("x.toml") == "x"
+}
+
+test "a saved workspace survives the round trip and a damaged one is refused" {
+    let state = SsState {}
+    let win = SsWindow { placed: true, x: 10.5, y: -20.0, w: 900.0, h: 600.0 }
+    win.groups.push(SsGroup { id: 3u64, name: "Wörk \"q\"", color: 2u64, collapsed: true })
+    let tab = SsTab { group: 3u64, title: "api", focus: 2u64 }
+    tab.nodes.push(SsNode { dir: 1u64, ratio: 0.3, first: 1u64, second: 2u64 })
+    tab.nodes.push(SsNode { cwd: "/a", agent: "claude" })
+    tab.nodes.push(SsNode { cwd: "/b" })
+    win.tabs.push(move tab)
+    state.windows.push(move win)
+    let .Some(back) = ss_decode(ss_encode(state)) else { assert false; return }
+    assert back == state
+    assert ft_leaf_cwd(back.windows[0].tabs[0], 0u64) == "/a"
+    assert ss_decode("{\"version\":1,\"windows\":[") is .None
+    assert ss_decode("{\"version\":99,\"windows\":[]}") is .None
+    // A node that points at itself must not hang.
+    let loop_tab = SsTab {}
+    loop_tab.nodes.push(SsNode { dir: 1u64, first: 0u64, second: 0u64 })
+    assert ft_leaf_cwd(loop_tab, 0u64) == ""
+}
+
+test "AI tools get only what the access setting allows" {
+    for tool in ["list_sessions", "read_session", "read_web_page", "inspect_dom"] {
+        assert !mc_allowed(tool, .Off) && mc_allowed(tool, .Read) && mc_allowed(tool, .Control)
+    }
+    for tool in ["new_session", "send_to_session", "send_keys", "focus_session"] {
+        assert !mc_allowed(tool, .Off) && !mc_allowed(tool, .Read) && mc_allowed(tool, .Control)
+    }
+    assert !mc_allowed("rm", .Control) && !mc_allowed("", .Control)
+    assert mc_parse_mode("Control") == .Some(.Control)
+    assert mc_parse_mode("yes") is .None
+}
+
+test "the Windows control file is read strictly" {
+    assert mc_parse_note("50123 abcdefghijkmnpqrstuvwxyz23\n") == .Some((50123u16, "abcdefghijkmnpqrstuvwxyz23"))
+    for bad in ["", "50123", "0 abcdefghijkmnpqrstuvwxyz23", "70000 abcdefghijkmnpqrstuvwxyz23", "5x abcdefghijkmnpqrstuvwxyz23", "50123 short"] { assert mc_parse_note(bad) is .None }
+}
+
+test "the MCP server answers the handshake and stays quiet for notifications" {
+    provide { std.sys.Clock.Test, std.os.Libc, std.sys.Fs.Empty, std.sys.Net.Live, std.sys.Poll.Test, std.sys.Random.Fixed, std.sys.TlsRoots.Empty, http.LiteralLookup } {
+        let .Some(hi) = mc_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", "/nonexistent.sock") else { assert false; return }
+        assert hi.contains("\"id\":1,") && hi.contains(MC_PROTOCOL)
+        let .Some(tools) = mc_handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}", "/nonexistent.sock") else { assert false; return }
+        assert tools.contains("\"id\":\"a\"") && tools.contains("wait_for_session")
+        assert mc_handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "/x") is .None
+        let .Some(bad) = mc_handle_line("{nope", "/x") else { assert false; return }
+        assert bad.contains("-32700")
+        let .Some(call) = mc_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_sessions\"}}", "/nonexistent.sock") else { assert false; return }
+        assert call.contains("\"isError\":true") && call.contains("not reachable")
+        let valid: bool = try {
+            std.json.skip_value(tools, mut 0u64)?
+            true
+        } catch { std.json.Bad { .. } => false }
+        assert valid
+    }
+}
+
+test "redraws give way to output, but never to typing" {
+    assert bt_frame_gap_ns(20_000_000u64, 0u64) == dm_MIN_FRAME_NS
+    assert bt_frame_gap_ns(1_000_000u64, 1_000_000_000u64) == dm_MIN_FRAME_NS
+    assert bt_frame_gap_ns(10_000_000u64, 1_000_000_000u64) == 30_000_000u64
+    assert bt_frame_gap_ns(900_000_000u64, 1_000_000_000u64) == 50_000_000u64
+}
+
+test "the sidebar edge snaps to the slim width" {
+    assert ft_side_snap(20.0) == FT_SLIM_W && ft_side_snap(129.0) == FT_SLIM_W
+    assert ft_side_snap(140.0) == FT_SIDE_MIN && ft_side_snap(250.4) == 250.0
+    assert ft_side_snap(900.0) == FT_SIDE_MAX && ft_side_snap(-5.0) == FT_SLIM_W
+}
+
+test "a quiet screen that waits for an answer is told from one that is done" {
+    assert ft_asks(["Overwrite file.txt? [y/N]"], false) == .Answer
+    assert ft_asks(["Password:"], false) == .Answer
+    assert ft_asks(["me@server:~$ "], false) == .Prompt
+    assert ft_asks([">>> "], false) == .Prompt
+    assert ft_asks(["  Local:   http://localhost:5173/"], false) == .Nothing
+    assert ft_asks(["Esc to cancel", "  2. No", "\u{276F} 1. Yes", "Do you want to proceed?"], true) == .Answer
+    assert ft_asks(["? for shortcuts", "\u{276F} is it done?", "Shall I run the migration?"], true) == .Question
+    assert ft_asks(["? for shortcuts", "\u{276F} is it done?", "All tests pass."], true) == .Nothing
+    let none: [str; 0] = []
+    assert ft_asks(none, true) == .Nothing
+}

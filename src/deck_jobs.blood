@@ -1,0 +1,99 @@
+/// Saved servers and automations inside the app (`namespace fruit`).
+namespace fruit
+
+/// The session a planned command uses, and when it ran.
+priv struct AuJob {
+    name: str,
+    text: str,
+    last: i64,
+    win_id: u64 = 0u64,
+    pane: Option<PaneId> = .None,
+}
+
+priv fn ft_connect(mut app: BtApp, win_id: u64, typed: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(server) = cn_server(typed) else {
+        bt_set_toast(mut app, win_id, "Write the server as user@host or user@host:port", now_ns)
+        return
+    }
+    let address = cn_address(server)
+    if std.os.target() is .Windows {
+        // Windows' own ssh asks for the password each time; the server is still saved.
+        if ft_open_session(mut app, win_id, .None, "", server.target, mux, now_ns) is .Some(pane) {
+            ft_type(mut app, win_id, pane, "ssh ${if server.port.is_empty() { "" } else { "-p ${server.port} " }}${server.target}\r", mux)
+        }
+        bt_persist_field(mut app, win_id, "servers.${toml.format_toml_string(address)}", address, true, now_ns)
+        return
+    }
+    ft_open_tool(mut app, win_id, "ssh", address, server.target, mux, now_ns)
+}
+
+priv fn ft_job_at(mut app: BtApp, i: u64, now: i64) -> u64 {
+    let name = app.cfg.automations[i].chord.clone()
+    let text = app.cfg.automations[i].action.clone()
+    for j in 0..app.deck.jobs.len() {
+        if app.deck.jobs[j].name == name {
+            // A changed plan starts counting again.
+            if app.deck.jobs[j].text != text { app.deck.jobs[j].text = text; app.deck.jobs[j].last = now }
+            return j
+        }
+    }
+    app.deck.jobs.push(AuJob { name, text, last: now })
+    app.deck.jobs.len() - 1u64
+}
+
+priv fn ft_local_secs(app: BtApp) -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000i64 + app.deck.tz_secs }
+
+/// Runs saved command `i` in its own session, using that session again when it is idle.
+priv fn ft_run_job(mut app: BtApp, win_id: u64, i: u64, show: bool, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if i >= app.cfg.automations.len() { return }
+    let now = ft_local_secs(app)
+    let j = ft_job_at(mut app, i, now)
+    app.deck.jobs[j].last = now
+    let name = app.deck.jobs[j].name.clone()
+    let (_, cmd) = au_parse(app.deck.jobs[j].text)
+    let old_win = app.deck.jobs[j].win_id
+    if app.deck.jobs[j].pane is .Some(pane) && bt_find_win_idx(app.wins.view_of(), old_win) is .Some(wi) && bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) is .Some(pi) && app.wins[wi].model.panes[pi].running {
+        let busy = !(app.wins[wi].model.panes[pi].ft.status is .Shell)
+        if show && ly_find_pane(app.wins[wi].model.ws, pane) is .Some(loc) {
+            ft_show_window(mut app, old_win)
+            bt_handle_msg(mut app, old_win, .SelectTab(loc.tab_idx), mux, now_ns)
+        }
+        // Still working on the last run: a second copy would only get in its way.
+        if busy { if show { bt_set_toast(mut app, old_win, "${name} is still running", now_ns) }; return }
+        ft_type(mut app, old_win, pane, "${cmd}\r", mux)
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active = app.wins[wi].model.ws.active
+    let before: Option<u64> = if !show && active < app.wins[wi].model.ws.tabs.len() { .Some(ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)) } else { .None }
+    if ft_open_session(mut app, win_id, .None, "", name, mux, now_ns) is .Some(pane) {
+        app.deck.jobs[j].win_id = win_id
+        app.deck.jobs[j].pane = .Some(pane)
+        ft_type(mut app, win_id, pane, "${cmd}\r", mux)
+    }
+    // A planned run must not take the screen away from what the person is doing.
+    if before is .Some(raw) && ft_tab_by_raw(app.wins[wi].model, raw) is .Some(t) { bt_handle_msg(mut app, win_id, .SelectTab(t), mux, now_ns) }
+}
+
+/// Starts what is due.
+priv fn ft_run_due(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if app.is_headless || app.is_demo || app.cfg.automations.is_empty() || app.wins.is_empty() { app.deck.started = app.deck.started || !app.wins.is_empty(); return }
+    if app.deck.job_check_ns != 0u64 && now_ns.saturating_sub(app.deck.job_check_ns) < 1_000_000_000u64 { return }
+    app.deck.job_check_ns = now_ns
+    let win_id = 0u64
+    for w in 0..app.wins.len() {
+        let id = app.wins[w].model.win_id
+        if !app.wins[w].model.is_quick && (win_id == 0u64 || id == app.focused_win_id) { win_id = id }
+    }
+    if win_id == 0u64 { return }
+    let first = !app.deck.started
+    app.deck.started = true
+    let now = ft_local_secs(app)
+    for i in 0..app.cfg.automations.len() {
+        let j = ft_job_at(mut app, i, now)
+        let (plan, _) = au_parse(app.deck.jobs[j].text)
+        if (first && plan is .Start) || au_due(plan, app.deck.jobs[j].last, now) {
+            ft_run_job(mut app, win_id, i, false, mux, now_ns)
+        }
+    }
+}

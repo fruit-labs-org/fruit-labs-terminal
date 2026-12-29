@@ -1,0 +1,343 @@
+/// The session deck: groups, coding-agent detection and session status (`namespace fruit`).
+/// Pure state and rules only, so every decision here is unit tested without a window.
+namespace fruit
+
+priv const FT_BUSY_GAP_NS: u64 = 1_500_000_000u64
+priv const FT_BUSY_MIN_NS: u64 = 1_000_000_000u64
+priv const FT_ECHO_NS: u64 = 350_000_000u64
+priv const FT_LONG_JOB_NS: u64 = 5_000_000_000u64
+priv const FT_HISTORY: u64 = 40u64
+priv const FT_MAX_GROUPS: u64 = 24u64
+
+/// One known coding agent. `resume` reopens its last conversation in the same folder.
+priv struct FtAgent {
+    key: str,
+    name: str,
+    command: str,
+    resume: str,
+    mark: str,
+    color: u32,
+}
+
+priv const FT_AGENTS: [FtAgent; 8] = [
+    FtAgent { key: "claude", name: "Claude Code", command: "claude", resume: "claude --continue", mark: "C", color: 0xD97757 },
+    FtAgent { key: "codex", name: "Codex", command: "codex", resume: "codex resume --last", mark: "X", color: 0x10A37F },
+    FtAgent { key: "opencode", name: "OpenCode", command: "opencode", resume: "opencode --continue", mark: "O", color: 0x8B8FA3 },
+    FtAgent { key: "gemini", name: "Gemini CLI", command: "gemini", resume: "", mark: "G", color: 0x4E8CF7 },
+    FtAgent { key: "cursor-agent", name: "Cursor Agent", command: "cursor-agent", resume: "", mark: "R", color: 0xB4B8C5 },
+    FtAgent { key: "copilot", name: "Copilot CLI", command: "copilot", resume: "", mark: "P", color: 0x9A6BFF },
+    FtAgent { key: "aider", name: "Aider", command: "aider", resume: "", mark: "A", color: 0x39B54A },
+    FtAgent { key: "amp", name: "Amp", command: "amp", resume: "", mark: "M", color: 0xF34E3F },
+]
+
+/// Group colours, named after fruit: berry, mango, kiwi, blueberry, dragonfruit, papaya.
+priv const FT_COLORS: [u32; 6] = [0xF0525F, 0xF5A524, 0x6CC24A, 0x4E8CF7, 0xE255A1, 0xFF7A45]
+priv const FT_ACCENTS: [str; 6] = ["berry", "mango", "kiwi", "blueberry", "dragonfruit", "papaya"]
+
+priv const FT_ACCENT_DARK: [u32; 6] = [0xF0525F, 0xF5B041, 0x86D45F, 0x6AA5FF, 0xF07ABA, 0xFF8A5C]
+priv const FT_ACCENT_LIGHT: [u32; 6] = [0xC41E3A, 0xA86200, 0x37801F, 0x1A6BFF, 0xB82A7C, 0xC7481A]
+priv const FT_FILL_DARK: [u32; 6] = [0xCB4050, 0xB87410, 0x4B9330, 0x3D78DB, 0xC24588, 0xCF5A2C]
+priv const FT_FILL_LIGHT: [u32; 6] = [0xC42B3E, 0xA86200, 0x37801F, 0x1A6BFF, 0xB82A7C, 0xC7481A]
+
+/// What AI tools connected over MCP may do.
+@derive(Copy, Eq, Show)
+priv enum FtMcpMode { Off, Read, Control }
+
+priv fn ft_accent_index(name: str) -> u64 {
+    for i in 0..FT_ACCENTS.len() {
+        if name.eq_ignore_ascii_case(FT_ACCENTS[i]) { return i }
+    }
+    0u64
+}
+
+@derive(Eq, Show)
+priv struct FtGroup {
+    id: u64,
+    name: str,
+    color: u64 = 0u64,
+    collapsed: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum FtStatus {
+    /// Waiting at a shell prompt.
+    Shell,
+    /// A normal command is running.
+    Running,
+    /// An agent is producing output.
+    Working,
+    /// An agent is idle and you have already seen it.
+    Ready,
+    /// Finished, and you have not looked yet.
+    Done,
+    /// Waiting for your answer, or it rang for you.
+    Attention,
+    Exited,
+}
+
+/// What the bottom of a quiet screen says.
+@derive(Copy, Eq, Show)
+priv enum FtAsk {
+    Nothing,
+    /// A program sits at its own prompt, such as a remote shell.
+    Prompt,
+    /// The last words are a question.
+    Question,
+    /// It cannot go on without an answer.
+    Answer,
+}
+
+/// Reads the last lines, newest first. Agents draw a box under their text, so more lines count there.
+priv fn ft_asks(lines: [str], agent: bool) -> FtAsk {
+    for i in 0..lines.len() {
+        let low = std.text.lower(lines[i].trim())
+        for sign in ["(y/n)", "[y/n]", "(yes/no)", "(yes/no/[fingerprint])", "press enter", "press return", "press any key", "hit enter", "enter to select", "enter to confirm"] {
+            if low.contains(sign) { return .Answer }
+        }
+        if agent {
+            for sign in ["\u{276F} 1.", "\u{203A} 1.", "> 1. yes", "do you want to proceed", "do you trust"] { if low.contains(sign) { return .Answer } }
+        } else {
+            if low.ends_with(":") || low.ends_with("?") { return .Answer }
+            for sign in ["$", "%", "#", ">", "\u{276F}"] { if low.ends_with(sign) { return .Prompt } }
+            return .Nothing
+        }
+    }
+    if agent {
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            if line.ends_with("?") && !line.starts_with(">") && !line.starts_with("\u{276F}") && !line.starts_with("\u{203A}") { return .Question }
+        }
+    }
+    .Nothing
+}
+
+/// Live facts about one pane, refreshed by the sampler.
+priv struct FtPane {
+    shell_pid: i32 = 0i32,
+    fg_pid: i32 = 0i32,
+    fg_name: str = "",
+    agent: Option<u64> = .None,
+    status: FtStatus = .Shell,
+    cpu_pct: f32 = 0.0,
+    rss: u64 = 0u64,
+    last_cpu_ns: u64 = 0u64,
+    sampled_ns: u64 = 0u64,
+    last_input_ns: u64 = 0u64,
+    last_out_ns: u64 = 0u64,
+    /// Counts output, so remote viewers know when to look again.
+    frames: u64 = 0u64,
+    burst_ns: u64 = 0u64,
+    fg_since_ns: u64 = 0u64,
+    /// It rang or sent a notification since you last looked.
+    rang: bool = false,
+    ask: FtAsk = .Nothing,
+    /// A program that fills the screen, such as an editor.
+    full: bool = false,
+    /// Output count at the last look, and for how many looks it has not changed.
+    still_at: u64 = 0u64,
+    still: u64 = 0u64,
+}
+
+/// Records output. Echo right after typing, focusing or resizing is not agent work.
+priv fn ft_note_output(mut p: FtPane, now_ns: u64) {
+    p.frames += 1u64
+    if now_ns.saturating_sub(p.last_input_ns) < FT_ECHO_NS { return }
+    if now_ns.saturating_sub(p.last_out_ns) > FT_BUSY_GAP_NS { p.burst_ns = now_ns }
+    p.last_out_ns = now_ns
+}
+
+priv fn ft_is_busy(p: FtPane, now_ns: u64) -> bool {
+    p.last_out_ns != 0u64
+        && now_ns.saturating_sub(p.last_out_ns) <= FT_BUSY_GAP_NS
+        && p.last_out_ns.saturating_sub(p.burst_ns) >= FT_BUSY_MIN_NS
+}
+
+/// The next status. `seen` means this session is on screen in the focused window.
+priv fn ft_next_status(p: FtPane, alive: bool, now_ns: u64, seen: bool) -> FtStatus {
+    if !alive { return .Exited }
+    let held = p.rang && !seen
+    if p.agent is .Some(_) {
+        if p.ask == .Answer { return .Attention }
+        if ft_is_busy(p, now_ns) { return .Working }
+        if seen { return .Ready }
+        if p.status is .Attention && p.ask == .Question { return .Attention }
+        if held || (p.status is .Working | .Done | .Attention) { return if p.ask == .Question { .Attention } else { .Done } }
+        return .Ready
+    }
+    if p.fg_pid != 0i32 && p.fg_pid != p.shell_pid { return if held || (p.ask == .Answer && !p.full) { .Attention } else { .Running } }
+    if held || p.ask == .Answer { return .Attention }
+    let was_long = (p.status is .Running | .Working | .Attention) && !p.rang && now_ns.saturating_sub(p.fg_since_ns) >= FT_LONG_JOB_NS
+    // Green stays until you type here or come back to it.
+    if (p.status is .Done) || was_long { return .Done }
+    .Shell
+}
+
+priv fn ft_base_name(path: str) -> str {
+    let at: u64 = path.len()
+    while at > 0u64 && path.byte(at - 1u64) != '/' { at -= 1u64 }
+    path[at..path.len()].clone()
+}
+
+priv fn ft_is_runtime(name: str) -> bool {
+    name == "node" || name == "bun" || name == "deno" || name.starts_with("python") || name.starts_with("Python") || name == "uv"
+}
+
+/// Finds a known agent from `[executable, argv0, argv1, ..]`. A file merely named after an agent
+/// (`vim claude`) does not count: only programs, or scripts run by a language runtime, do.
+priv fn ft_detect(args: [str]) -> Option<u64> {
+    if args.len() == 0u64 { return .None }
+    let exe = ft_base_name(args[0])
+    let argv0: str = if args.len() > 1u64 { ft_base_name(args[1]) } else { "" }
+    let script: str = if args.len() > 2u64 && (ft_is_runtime(exe) || ft_is_runtime(argv0)) { args[2].clone() } else { "" }
+    let script_name = ft_base_name(script)
+    for i in 0..FT_AGENTS.len() {
+        let key = FT_AGENTS[i].key
+        if exe == key || argv0 == key || script_name == key { return .Some(i) }
+        // Versioned installs: ~/.local/share/claude/versions/2.1.0
+        if args[0].contains("/${key}/versions/") || script.contains("/${key}/") || script.contains("/${key}-") { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ft_fmt_bytes(n: u64) -> str {
+    if n >= 1_073_741_824u64 {
+        let tenths = n / 107_374_182u64
+        return "${tenths / 10u64}.${tenths % 10u64} GB"
+    }
+    if n < 1024u64 { return "${n} bytes" }
+    if n < 1_048_576u64 { return "${n / 1024u64} KB" }
+    "${n / 1_048_576u64} MB"
+}
+
+priv fn ft_fmt_cpu(pct: f32) -> str {
+    let whole = std.f32.max(0.0, pct + 0.5).to_u64()
+    "${whole}%"
+}
+
+/// Folder name for a row: `~` for home, else the last path component.
+priv fn ft_folder(cwd: str, home: str) -> str {
+    if cwd.is_empty() { return "" }
+    if cwd == home { return "~" }
+    let trimmed: str = if cwd.len() > 1u64 && cwd.ends_with("/") { cwd[0u64..cwd.len() - 1u64].clone() } else { cwd.clone() }
+    let name = ft_base_name(trimmed)
+    if name.is_empty() { trimmed.clone() } else { name.clone() }
+}
+
+priv fn ft_group_rank(groups: [FtGroup], id: u64) -> u64 {
+    for i in 0..groups.len() {
+        if groups[i].id == id { return i }
+    }
+    0u64
+}
+
+/// Keeps tabs in the order the sidebar shows them, so Cmd+1..9 always match what you see.
+priv fn ft_sort_tabs(mut ws: LyWorkspace, groups: [FtGroup]) {
+    let i: u64 = 1u64
+    while i < ws.tabs.len() {
+        let j = i
+        while j > 0u64 && ft_group_rank(groups, ws.tabs[j - 1u64].group) > ft_group_rank(groups, ws.tabs[j].group) {
+            if !ly_move_tab(mut ws, j, j - 1u64) { break }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Whether this tab is the first of its session, which is where the sidebar draws the session.
+priv fn ft_leads(ws: LyWorkspace, ti: u64) -> bool { ti == 0u64 || ws.tabs[ti - 1u64].session != ws.tabs[ti].session }
+
+/// The tabs of a session as `start..end`.
+priv fn ft_span(ws: LyWorkspace, ti: u64) -> (u64, u64) {
+    let start = ti
+    while start > 0u64 && !ft_leads(ws, start) { start -= 1u64 }
+    let end = ti + 1u64
+    while end < ws.tabs.len() && !ft_leads(ws, end) { end += 1u64 }
+    (start, end)
+}
+
+/// The tab of this session that was used last.
+priv fn ft_session_tab(ws: LyWorkspace, ti: u64) -> u64 {
+    let (start, end) = ft_span(ws, ti)
+    let best = start
+    for i in start..end {
+        if i == ws.active { return i }
+        if ws.tabs[i].mru_seq > ws.tabs[best].mru_seq { best = i }
+    }
+    best
+}
+
+/// The first tab of the session shown at place `nth`.
+priv fn ft_nth_session(ws: LyWorkspace, nth: u64) -> Option<u64> {
+    let n = 0u64
+    for i in 0..ws.tabs.len() {
+        if !ft_leads(ws, i) { continue }
+        if n == nth { return .Some(i) }
+        n += 1u64
+    }
+    .None
+}
+
+/// Moves the session in `from..end` in front of the tab at `to`.
+priv fn ft_move_block(mut ws: LyWorkspace, from: u64, end: u64, to: u64) {
+    for k in from..end { let _ = ly_move_tab(mut ws, k, to + (k - from)) }
+}
+
+/// Moves the active tab one place inside its session. At the session's edge the whole session moves,
+/// and at a group's edge it joins the next group instead of jumping over it.
+priv fn ft_step_tab(mut ws: LyWorkspace, right: bool) -> bool {
+    let cur = ws.active
+    if cur >= ws.tabs.len() { return false }
+    let (start, end) = ft_span(ws, cur)
+    if right && cur + 1u64 < end { return ly_move_tab(mut ws, cur, cur + 1u64) }
+    if !right && cur > start { return ly_move_tab(mut ws, cur, cur - 1u64) }
+    if (right && end >= ws.tabs.len()) || (!right && start == 0u64) { return false }
+    let beside = if right { end } else { start - 1u64 }
+    if ws.tabs[beside].group != ws.tabs[cur].group {
+        let group = ws.tabs[beside].group
+        for i in start..end { ws.tabs[i].group = group }
+        return true
+    }
+    let (a, b) = ft_span(ws, beside)
+    if right { ft_move_block(mut ws, a, b, start) } else { ft_move_block(mut ws, start, end, a) }
+    true
+}
+
+priv fn ft_group_count(ws: LyWorkspace, id: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ws.tabs.len() {
+        if ws.tabs[i].group == id && ft_leads(ws, i) { n += 1u64 }
+    }
+    n
+}
+
+priv fn ft_next_group_id(groups: [FtGroup]) -> u64 {
+    let top: u64 = 0u64
+    for i in 0..groups.len() { top = std.num.max(top, groups[i].id) }
+    top + 1u64
+}
+
+/// First tab of the next non-empty group in direction `step` (`1` or `-1`), wrapping round.
+priv fn ft_neighbor_group_tab(ws: LyWorkspace, groups: [FtGroup], step: i64) -> Option<u64> {
+    let n = groups.len()
+    if n == 0u64 || ws.active >= ws.tabs.len() { return .None }
+    let at = ft_group_rank(groups, ws.tabs[ws.active].group)
+    for hop in 1..n {
+        let g = if step > 0i64 { (at + hop) % n } else { (at + n - hop) % n }
+        for t in 0..ws.tabs.len() {
+            if ws.tabs[t].group == groups[g].id { return .Some(t) }
+        }
+    }
+    .None
+}
+
+/// Copies the group list, dropping groups with no sessions except when that would leave none.
+priv fn ft_prune_groups(ws: LyWorkspace, mut groups: Vec<FtGroup>) {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if groups.len() > 1u64 && ft_group_count(ws, groups[i].id) == 0u64 {
+            let _ = groups.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}

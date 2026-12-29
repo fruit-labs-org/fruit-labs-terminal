@@ -1,0 +1,310 @@
+/// Remote access inside the running app (`namespace fruit`): sockets, viewers and its settings page.
+///
+/// Everything runs on the main loop without blocking. With the setting off there is no socket.
+namespace fruit
+
+priv fn rm_key_path(config_path: str) -> str { "${ss_dir_of(config_path)}/remote.key" }
+
+priv fn rm_close_peer(move peer: RmPeer) needs { std.os.Libc } {
+    let RmPeer { fd, .. } = move peer
+    std.os.close_quiet(move fd)
+}
+
+priv fn rm_stop(mut srv: RmServer) needs { std.os.Libc } {
+    let old = std.mem.replace(mut srv.listener, .None)
+    if move old is .Some(fd) { std.os.close_quiet(move fd) }
+    let peers = std.mem.replace(mut srv.peers, Vec.new<RmPeer>())
+    for peer in move peers { rm_close_peer(move peer) }
+    srv.watching = 0u64
+    srv.link = ""
+}
+
+priv fn rm_consume(move srv: RmServer) needs { std.os.Libc } {
+    let RmServer { listener, peers, .. } = move srv
+    if move listener is .Some(fd) { std.os.close_quiet(move fd) }
+    for peer in move peers { rm_close_peer(move peer) }
+}
+
+/// The saved key, or a new one kept in a file only this user can read.
+priv fn rm_load_key(config_path: str) -> str needs { FtMacSys, std.sys.Fs, std.sys.Random } { rm_load_key_at(rm_key_path(config_path)) }
+
+priv fn rm_load_key_at(path: str) -> str needs { FtMacSys, std.sys.Fs, std.sys.Random } {
+    if cio_read_text_bounded(path, "") is .Ok(text) {
+        let old = text.trim().clone()
+        if old.len() == 26u64 { return old }
+    }
+    let raw: Vec<u8> = try { std.sys.Random.bytes(26u64)? } catch { std.os.Errno { .. } => [] }
+    if raw.len() != 26u64 { return "" }
+    let key = rm_key_of(raw.view_of())
+    // The file is closed to other users before the key goes in.
+    let tmp = "${path}.tmp"
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(ss_dir_of(path))?
+        std.sys.write_text(tmp, "")?
+        sm_make_private(tmp, 0o600)
+        std.sys.write_text(tmp, key)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if made { key } else { "" }
+}
+
+priv fn rm_start(mut srv: RmServer, cfg: BtConfig, config_path: str) needs { FtMacSys, std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if srv.key.is_empty() { srv.key = rm_load_key(config_path) }
+    if srv.key.is_empty() { srv.error = "Could not create a key for remote access."; return }
+    let bind: u32 = if cfg.remote_lan { 0u32 } else { 0x7F00_0001 }
+    // A few ports are tried, so a second copy of the app still works.
+    for step in 0..10u64 {
+        let port = cfg.remote_port + step
+        if port > 65535u64 { break }
+        let got: Option<std.os.Fd> = try { .Some(std.os.tcp_listen(bind, port.to_u16(), 16i32)?) } catch { std.os.Errno { .. } => .None }
+        let .Some(fd) = move got else { continue }
+        let quiet: bool = try { std.os.set_nonblocking(fd)?; true } catch { std.os.Errno { .. } => false }
+        if !quiet { std.os.close_quiet(move fd); continue }
+        let old = std.mem.replace(mut srv.listener, .Some(move fd))
+        if move old is .Some(stale) { std.os.close_quiet(move stale) }
+        srv.port = port
+        srv.lan = cfg.remote_lan
+        srv.error = ""
+        rm_refresh_link(mut srv)
+        return
+    }
+    srv.error = "Port ${cfg.remote_port} is in use. Choose another remote_port in the config file."
+}
+
+priv fn rm_refresh_link(mut srv: RmServer) needs { std.sys.Net } {
+    let ip: u32 = 0x7F00_0001
+    if srv.lan {
+        let raw: Vec<u32> = Vec.new<u32>()
+        let found: Vec<std.sys.Ipv4Addr> = try { std.sys.Net.local_addrs()? } catch { std.sys.IoError { .. } => [] }
+        for a in found { raw.push(a.bits()) }
+        match rm_pick_address(raw.view_of()) {
+            .Some(best) => { ip = best; srv.error = "" },
+            .None => srv.error = "This computer is not connected to a network.",
+        }
+    }
+    srv.link = rm_link(ip, srv.port, srv.key)
+}
+
+priv fn rm_answer(mut app: BtApp, i: u64, req: RmRequest, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let out: str = ""
+    if req.path == "/" {
+        out = if req.method == "GET" { rm_reply("200 OK", "text/html; charset=utf-8", RM_PAGE) } else { rm_reply("405 Method Not Allowed", "text/plain", "") }
+    } else if !req.path.starts_with("/api/") {
+        out = rm_reply("404 Not Found", "text/plain", "Not found")
+    } else if !rm_key_ok(app.remote.key, req.key) {
+        out = rm_reply("401 Unauthorized", "text/plain", "Wrong key")
+    } else if req.path == "/api/call" && req.method == "POST" {
+        let call: Option<McCall> = try { .Some(std.json.decode<McCall>(req.body)?) } catch { std.json.Bad { .. } => .None }
+        let mode = app.cfg.remote
+        let reply: McReply = match call { .Some(c) => mc_execute(mut app, c, mode, "A remote device", mux, now_ns), .None => mc_no("Bad request.") }
+        out = rm_reply("200 OK", "application/json", std.json.encode(reply))
+    } else if req.method == "GET" && rm_stream_session(req.path) is .Some(session) {
+        app.remote.peers[i].stream = true
+        app.remote.peers[i].session = session
+        app.remote.peers[i].beat_ns = now_ns
+        out = RM_STREAM_HEAD.clone()
+    } else {
+        out = rm_reply("404 Not Found", "text/plain", "Not found")
+    }
+    app.remote.peers[i].output.push_str(out)
+}
+
+/// Adds the session list and changed screen rows for one viewer.
+priv fn rm_feed(mut app: BtApp, i: u64, now_ns: u64) {
+    if now_ns.saturating_sub(app.remote.peers[i].frame_ns) < RM_FRAME_NS { return }
+    if app.remote.peers[i].list_ns == 0u64 || now_ns.saturating_sub(app.remote.peers[i].list_ns) >= RM_LIST_NS {
+        app.remote.peers[i].list_ns = now_ns
+        let list = "{\"t\":\"list\",\"control\":${app.cfg.remote == .Control},\"v\":${mc_list(app)}}\n"
+        if list != app.remote.peers[i].list {
+            app.remote.peers[i].output.push_str(list)
+            app.remote.peers[i].list = list
+            app.remote.peers[i].beat_ns = now_ns
+        }
+    }
+    if !app.remote.peers[i].session.is_empty() && mc_find(app, app.remote.peers[i].session) is .Some((w, t)) {
+        if bt_find_pane_idx(app.wins[w].model.panes.view_of(), app.wins[w].model.ws.tabs[t].focused) is .Some(pi) {
+            let stamp = app.wins[w].model.panes[pi].ft.frames
+            let size = app.wins[w].model.panes[pi].state.term.size()
+            // Unchanged sessions cost one comparison.
+            if stamp + 1u64 != app.remote.peers[i].seen_ns || size.rows != app.remote.peers[i].rows.len() {
+                app.remote.peers[i].seen_ns = stamp + 1u64
+                app.remote.peers[i].frame_ns = now_ns
+                if rm_frame(mut app.remote.peers[i], app.wins[w].model.panes[pi].state.term, app.wins[w].model.theme) is .Some(frame) {
+                    app.remote.peers[i].output.push_str(frame)
+                    app.remote.peers[i].beat_ns = now_ns
+                }
+            }
+        }
+    }
+    if now_ns.saturating_sub(app.remote.peers[i].beat_ns) >= RM_BEAT_NS {
+        app.remote.peers[i].output.push_str("\n")
+        app.remote.peers[i].beat_ns = now_ns
+    }
+}
+
+priv fn rm_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { FtMacSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let want = app.cfg.remote != .Off && !app.cfg_store.path.is_empty() && !app.is_headless
+    let live = app.remote.listener is .Some(_)
+    if live && (!want || app.remote.lan != app.cfg.remote_lan) { rm_stop(mut app.remote) }
+    if want && app.remote.listener is .None && app.remote.error.is_empty() {
+        rm_start(mut app.remote, app.cfg, app.cfg_store.path)
+    }
+    for w in 0..app.wins.len() {
+        if app.wins[w].model.remote_link != app.remote.link || app.wins[w].model.remote_error != app.remote.error || app.wins[w].model.remote_watching != app.remote.watching {
+            app.wins[w].model.remote_link = app.remote.link.clone()
+            app.wins[w].model.remote_error = app.remote.error.clone()
+            app.wins[w].model.remote_watching = app.remote.watching
+            app.wins[w].model.dirty = true
+        }
+    }
+    if !want { return }
+    let arrived: Vec<std.os.Fd> = Vec.new<std.os.Fd>()
+    if app.remote.listener is .Some(listener) {
+        for _ in 0..16u64 {
+            let got: Option<std.os.Fd> = try { .Some(std.os.accept_nonblocking(listener)?) } catch { std.os.Errno { .. } => .None }
+            if move got is .Some(fd) { arrived.push(move fd) } else { break }
+        }
+    }
+    for fd in move arrived {
+        if app.remote.peers.len() >= RM_MAX_PEERS { std.os.close_quiet(move fd); continue }
+        app.remote.peers.push(RmPeer { fd: move fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), since_ns: now_ns })
+    }
+    let i: u64 = 0u64
+    let watching: u64 = 0u64
+    while i < app.remote.peers.len() {
+        let done = !app.remote.peers[i].stream && now_ns.saturating_sub(app.remote.peers[i].since_ns) > RM_PEER_TTL_NS
+        let answered = app.remote.peers[i].stream || app.remote.peers[i].output.len() > 0u64
+        let chunk: Vec<u8> = Vec.filled<u8>(16_384u64, 0u8)
+        for _ in 0..32u64 {
+            let n: Option<u64> = try { .Some(std.os.recv(app.remote.peers[i].fd, mut chunk.items.slice_mut(0u64, 16_384u64))?) } catch { std.os.Errno { code } => {
+                if code != std.os.EAGAIN { done = true }
+                .None
+            } }
+            let .Some(count) = n else { break }
+            if count == 0u64 { if app.remote.peers[i].stream || !answered { done = true }; break }
+            // A viewer that keeps sending after its request is not a browser.
+            if answered { done = true; break }
+            app.remote.peers[i].input.push_bytes(chunk.view_of()[0u64..count])
+        }
+        if !answered && !done {
+            match rm_parse(app.remote.peers[i].input.view_of()) {
+                .More => {},
+                .Bad => app.remote.peers[i].output.push_str(rm_reply("400 Bad Request", "text/plain", "Bad request")),
+                .Ready(req) => rm_answer(mut app, i, req, mux, now_ns),
+            }
+        }
+        // A slow viewer gets its next frame only after the last one has gone out.
+        if app.remote.peers[i].stream && !done && app.remote.peers[i].sent >= app.remote.peers[i].output.len() {
+            app.remote.peers[i].output = std.bytes.Bytes.new()
+            app.remote.peers[i].sent = 0u64
+            app.remote.peers[i].since_ns = now_ns
+            rm_feed(mut app, i, now_ns)
+        }
+        while !done && app.remote.peers[i].sent < app.remote.peers[i].output.len() {
+            let from = app.remote.peers[i].sent
+            let wrote: Option<u64> = try { .Some(std.os.send(app.remote.peers[i].fd, app.remote.peers[i].output.view_of()[from..app.remote.peers[i].output.len()])?) } catch { std.os.Errno { code } => {
+                if code != std.os.EAGAIN { done = true }
+                .None
+            } }
+            let .Some(count) = wrote else { break }
+            app.remote.peers[i].sent += count
+        }
+        if app.remote.peers[i].stream {
+            watching += 1u64
+            // Gone without saying so: nothing accepted for thirty seconds.
+            if app.remote.peers[i].sent < app.remote.peers[i].output.len() && now_ns.saturating_sub(app.remote.peers[i].since_ns) > 3u64 * RM_PEER_TTL_NS { done = true }
+        } else if app.remote.peers[i].output.len() > 0u64 && app.remote.peers[i].sent >= app.remote.peers[i].output.len() {
+            done = true
+        }
+        if done {
+            if app.remote.peers[i].stream { watching -= 1u64 }
+            if move app.remote.peers.try_remove(i) is .Some(peer) { rm_close_peer(move peer) }
+        } else {
+            i += 1u64
+        }
+    }
+    if watching > app.remote.watching { bt_set_toast(mut app, app.focused_win_id, "A remote device connected", now_ns) }
+    app.remote.watching = watching
+}
+
+priv fn ft_draw_qr(mut v: ui.View<BtMsg>, link: str) {
+    let .Some(dark) = qr_encode(link) else { return }
+    let unit: f32 = 3.0
+    v.col("qr", ui.Box { w: .Fixed { pt: unit * 45.0 }, h: .Fixed { pt: unit * 45.0 }, pad: ui.Insets.all(unit * 4.0), style: v.style(ui.Style { bg: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }), corners: .Squircle, radius: 10.0 }) }) { mut v =>
+        v.describe_label("QR code with the link for another device")
+        for r in 0..QR_SIZE {
+            v.row("r${r}", ui.Box { h: .Fixed { pt: unit } }) { mut v =>
+                let c: u64 = 0u64
+                while c < QR_SIZE {
+                    let on = dark[r * QR_SIZE + c]
+                    let from = c
+                    while c < QR_SIZE && dark[r * QR_SIZE + c] == on { c += 1u64 }
+                    let size: ui.Box = ui.Box { w: .Fixed { pt: unit * (c - from).to_f32() }, h: .Fixed { pt: unit } }
+                    if on {
+                        v.rect("c${from}", ui.Box { w: size.w, h: size.h, style: v.style(ui.Style { bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) }) })
+                    } else {
+                        v.rect("c${from}", size)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ft_settings_remote(mut v: ui.View<BtMsg>, m: BtWinModel, pal: ChPalette) {
+    let modes: [(str, FtMcpMode); 3] = [("Off", .Off), ("View only", .Read), ("Full control", .Control)]
+    let opts: Vec<SegOption> = Vec.new<SegOption>()
+    for i in 0..modes.len() {
+        opts.push(SegOption { label: modes[i].0.clone(), selected: m.cfg.remote == modes[i].1, msg: .SetRemote(modes[i].1) })
+    }
+    let why: str = match m.cfg.remote {
+        .Off => "Nothing can connect. This computer does not listen on the network.",
+        .Read => "Devices with the link can see every session. They cannot type.",
+        .Control => "Devices with the link can see every session, open new ones and type in them, as you.",
+    }
+    v.col("mode", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Use your sessions from a browser")
+        v.col("rows", ui.Box { style: v.style(card_style(pal)) }) { mut v =>
+            ch_settings_segments(mut v, "seg", pal, "Access", opts.view_of(), why, .Stacked)
+        }
+    }
+    if m.cfg.remote == .Off { return }
+    v.col("pair", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Connect a device")
+        v.col("rows", ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: v.style(card_style(pal)) }) { mut v =>
+            let quiet = ui.Style { color: .Some(ch_quiet(pal)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) }
+            if !m.remote_error.is_empty() || m.remote_link.is_empty() {
+                v.text_box("err", if m.remote_error.is_empty() { "Starting…" } else { m.remote_error }, .Fill, .Hug, v.style(quiet))
+                return
+            }
+            v.row("in", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+                if m.cfg.remote_lan { ft_draw_qr(mut v, m.remote_link) }
+                v.col("say", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.text_box("how", if m.cfg.remote_lan { "Scan this code with a phone or tablet on the same network, or open the link on another computer. The link is a key: share it only with people you trust." } else { "Open the link in a browser on this computer." }, .Fill, .Hug, v.style(quiet))
+                    v.text_box("n", if m.remote_watching == 0u64 { "No device connected" } else if m.remote_watching == 1u64 { "1 device connected" } else { "${m.remote_watching} devices connected" }, .Fill, .Hug, v.style(quiet))
+                }
+            }
+            v.row("act", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                draw_small_button(mut v, pal, "New key", "Make a new key and disconnect old links", .NewRemoteKey)
+                draw_small_button(mut v, pal, "Copy link", "Copy the link", .CopyRemoteLink)
+                draw_small_button(mut v, pal, "Open", "Open in this computer's browser", .OpenRemoteLink)
+            }
+        }
+    }
+    let who: Vec<SegOption> = [
+        SegOption { label: "My network", selected: m.cfg.remote_lan, msg: .SetRemoteLan(true) },
+        SegOption { label: "This computer", selected: !m.cfg.remote_lan, msg: .SetRemoteLan(false) },
+    ]
+    let note: str = if m.cfg.remote_lan {
+        "The connection is not encrypted, so use a network you trust. On shared Wi-Fi, choose This computer and connect through SSH or a VPN."
+    } else {
+        "Only programs on this computer can connect. Reach it from elsewhere through an SSH tunnel to port ${m.cfg.remote_port}."
+    }
+    v.col("who", ui.Box.col(6.0)) { mut v =>
+        ch_section_label(mut v, pal, "Who can connect")
+        v.col("rows", ui.Box { style: v.style(card_style(pal)) }) { mut v =>
+            ch_settings_segments(mut v, "seg", pal, "Listen on", who.view_of(), note, .Stacked)
+        }
+    }
+}

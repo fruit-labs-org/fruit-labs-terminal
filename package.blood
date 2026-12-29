@@ -1,0 +1,85 @@
+/// Fruit Terminal: a native GPU terminal for running many coding agents (`fruit.main`).
+Package {
+    name: "fruit"
+    version: "0.1.0"
+    src: "src"
+    entry: "fruit.main"
+    toolchain: "0.0.26"
+    windows: Windows {
+        icon: "assets/fruit-terminal.ico"
+        product: "Fruit Terminal"
+        description: "Fruit Terminal"
+        company: "Fruit Labs"
+        copyright: "Copyright (c) 2026 Fruit Labs"
+    }
+    deps: [
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_ui_post_event",
+            "blood_win_hwnd_for_host",
+            "blood_win_set_titlebar",
+            "AttachConsole",
+            "GetStdHandle",
+            "SetStdHandle",
+            "proc_pidinfo",
+            "proc_listpids",
+            "sysctl",
+            "mach_timebase_info",
+            "chmod",
+            "localtime_r", "system",
+            "objc_getClass",
+            "sel_registerName",
+            "sel_getName",
+            "objc_msgSend",
+            "ShowWindow",
+            "IsZoomed",
+            "CGGetActiveDisplayList",
+            "CGDisplayBounds",
+            "CreateToolhelp32Snapshot",
+            "Process32FirstW",
+            "Process32NextW",
+            "OpenProcess",
+            "CloseHandle",
+            "GetProcessTimes",
+            "K32GetProcessMemoryInfo",
+            "QueryFullProcessImageNameW",
+            "NtQueryInformationProcess",
+            "GlobalMemoryStatusEx",
+            "GetTimeZoneInformation",
+            "EnumDisplayDevicesW",
+            "EnumDisplaySettingsW",
+            "MonitorFromPoint",
+            "GetDpiForMonitor",
+            "getpagesize",
+            "open",
+            "read",
+            "close",
+            "readlink",
+            "getdents64",
+        ]
+        macos: Link { frameworks: ["CoreGraphics"] }
+        windows: Link {
+            libs: ["ntdll", "user32", "shcore"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

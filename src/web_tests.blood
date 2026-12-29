@@ -1,0 +1,61 @@
+namespace fruit
+
+priv const WBT_PAGE: str = "<!doctype html><html><head><title>Fruit &amp; Veg</title><style>p{color:red}</style></head><body><nav><a href='/x'>Menu</a></nav><main id=top class='wide page'><h1>Fresh</h1><p>First <b>bold</b> word<p>Second &lt;tag&gt; <a href=\"/apples?x=1&amp;y=2\">apples</a><ul><li>One<li>Two</ul><pre>a\n  b</pre><script>if (a < b) { x('</p>') }</script></main><footer>Bye</footer></body></html>"
+
+test "pages parse with implied end tags, entities and raw script text" {
+    let n = wb_parse(WBT_PAGE)
+    let (_, ps) = wb_dom(n.view_of(), "main > p", false)
+    assert ps.contains("2 matches") && ps.contains("Second <tag>")
+    let (_, lis) = wb_dom(n.view_of(), "ul li", false)
+    assert lis.contains("2 matches")
+    let (_, s) = wb_dom(n.view_of(), "script", false)
+    assert s.contains("1 match") && s.contains("a < b")
+}
+
+test "selectors match tag, id, class, attribute and descent, and refuse the rest" {
+    let n = wb_parse(WBT_PAGE)
+    for good in ["#top", "main.wide.page", "[id=top] h1", "a[href=\"/x\"]", "body h1, table", "nav > a"] {
+        let (ok, text) = wb_dom(n.view_of(), good, false)
+        assert ok && text.contains("1 match")
+    }
+    let (_, none) = wb_dom(n.view_of(), "nav > h1", false)
+    assert none.contains("0 matches")
+    for bad in ["p:hover", "a >", "> a", "[x", "p + p", "a,,b"] { assert wb_selector(bad) is .None }
+}
+
+test "the reader keeps the main text and numbers full links" {
+    let text = wb_article(wb_parse(WBT_PAGE).view_of(), "https://ex.com/a/b", 80u64, false)
+    assert text.starts_with("Fruit & Veg\nhttps://ex.com/a/b")
+    assert text.contains("# Fresh") && text.contains("First bold word") && text.contains("apples[1]")
+    assert text.contains("- One\n") && text.contains("    a\n      b")
+    assert text.contains("[1] https://ex.com/apples?x=1&y=2")
+    assert !text.contains("Bye") && !text.contains("if (a")
+}
+
+test "a page cannot send escape codes to the terminal" {
+    let evil = "<title>\x1b]0;x\x07</title><p id='\x1b[2J'>a&#27;[31mb&#155;c\u{009b}d</p><pre>\x1b[2J&#x1b;c</pre>"
+    let n = wb_parse(evil)
+    let a = wb_article(n.view_of(), "https://e.com", 80u64, false)
+    let (_, d) = wb_dom(n.view_of(), "", false)
+    for t in [a, d] {
+        for i in 0..t.len() { assert t.byte(i) >= 0x20u8 || t.byte(i) == '\n' }
+        assert !t.contains("\u{009b}")
+    }
+}
+
+test "broken and hostile pages stay bounded" {
+    let deep = "<div>".repeat(20_000u64)
+    assert wb_parse(deep).len() == 20_001u64
+    let _ = wb_article(wb_parse(deep).view_of(), "https://e.com", 80u64, false)
+    for bad in ["<", "<a", "<a href", "<a href=\"", "<!--", "</", "<script>", "<p x=1", "&#", "<a =b>", ""] { let _ = wb_parse(bad) }
+}
+
+test "addresses are cleaned before they reach a shell" {
+    assert wb_clean_url("example.com/a b") == .Some("https://example.com/a%20b")
+    assert wb_clean_url("localhost:3000") == .Some("http://localhost:3000")
+    assert wb_clean_url("https://e.com/'; rm -rf ~ #`$(x)") == .Some("https://e.com/%27;%20rm%20-rf%20~%20#%60%24%28x%29")
+    for bad in ["", "file:///etc/passwd", "javascript:alert(1)", "ftp://x", "https://", "https://a@b.com", "a\nb"] { assert wb_clean_url(bad) is .None }
+    assert wb_join("https://e.com/a/b?q", "c") == "https://e.com/a/c"
+    assert wb_join("https://e.com", "c") == "https://e.com/c"
+    assert wb_join("http://e.com/a/", "//f.com/x") == "http://f.com/x"
+}

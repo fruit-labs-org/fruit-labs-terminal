@@ -1,0 +1,135 @@
+/// QR codes for the pairing link (`namespace fruit`): version 5, level L, up to 106 bytes.
+namespace fruit
+
+priv const QR_SIZE: u64 = 37u64
+priv const QR_DATA: u64 = 108u64
+priv const QR_ECC: u64 = 26u64
+
+priv fn qr_mul(a: u8, b: u8) -> u8 {
+    let x = a.to_u32()
+    let y = b.to_u32()
+    let r: u32 = 0u32
+    while y != 0u32 {
+        if (y & 1u32) != 0u32 { r = r ^ x }
+        x = x << 1u32
+        if (x & 256u32) != 0u32 { x = x ^ 0x11D }
+        y = y >> 1u32
+    }
+    r.to_u8()
+}
+
+priv fn qr_ecc(data: [u8]) -> Vec<u8> {
+    // Generator polynomial without its leading 1.
+    let poly: Vec<u8> = Vec.filled<u8>(QR_ECC, 0u8)
+    poly[QR_ECC - 1u64] = 1u8
+    let root: u8 = 1u8
+    for _ in 0..QR_ECC {
+        for j in 0..QR_ECC {
+            let next: u8 = if j + 1u64 < QR_ECC { poly[j + 1u64] } else { 0u8 }
+            poly[j] = qr_mul(poly[j], root) ^ next
+        }
+        root = qr_mul(root, 2u8)
+    }
+    let rem: Vec<u8> = Vec.filled<u8>(QR_ECC, 0u8)
+    for i in 0..data.len() {
+        let f = data[i] ^ rem[0]
+        for j in 0..QR_ECC {
+            let next: u8 = if j + 1u64 < QR_ECC { rem[j + 1u64] } else { 0u8 }
+            rem[j] = next ^ qr_mul(poly[j], f)
+        }
+    }
+    rem
+}
+
+/// Dark modules of the code, row by row, or `.None` when the text is too long.
+priv fn qr_encode(text: str) -> Option<Vec<bool>> {
+    if text.len() > QR_DATA - 2u64 { return .None }
+    let bits: Vec<bool> = Vec.new<bool>()
+    for i in 0..4u64 { bits.push(i == 1u64) }
+    for i in 0..8u64 { bits.push(((text.len() >> (7u64 - i)) & 1u64) != 0u64) }
+    for k in 0..text.len() {
+        for i in 0..8u64 { bits.push(((text.byte(k).to_u64() >> (7u64 - i)) & 1u64) != 0u64) }
+    }
+    for _ in 0..4u64 { if bits.len() < QR_DATA * 8u64 { bits.push(false) } }
+    while bits.len() % 8u64 != 0u64 { bits.push(false) }
+    let words: Vec<u8> = Vec.new<u8>()
+    for k in 0..bits.len() / 8u64 {
+        let w: u64 = 0u64
+        for i in 0..8u64 { w = (w << 1u64) | (if bits[k * 8u64 + i] { 1u64 } else { 0u64 }) }
+        words.push(w.to_u8())
+    }
+    let pad: bool = true
+    while words.len() < QR_DATA {
+        words.push(if pad { 0xECu8 } else { 0x11u8 })
+        pad = !pad
+    }
+    let ecc = qr_ecc(words.view_of())
+    for i in 0..ecc.len() { words.push(ecc[i]) }
+
+    let n = QR_SIZE
+    let dark: Vec<bool> = Vec.filled<bool>(n * n, false)
+    let fixed: Vec<bool> = Vec.filled<bool>(n * n, false)
+    let corners: [(u64, u64); 3] = [(0, 0), (0, 30), (30, 0)]
+    for k in 0..3u64 {
+        let (r0, c0) = corners[k]
+        for r in 0..n {
+            for c in 0..n {
+                // Finder plus its one-module light border.
+                if r + 1u64 < r0 || r > r0 + 7u64 || c + 1u64 < c0 || c > c0 + 7u64 { continue }
+                fixed[r * n + c] = true
+                if r < r0 || r > r0 + 6u64 || c < c0 || c > c0 + 6u64 { continue }
+                let y = r - r0
+                let x = c - c0
+                let edge = y == 0u64 || y == 6u64 || x == 0u64 || x == 6u64
+                let core = y >= 2u64 && y <= 4u64 && x >= 2u64 && x <= 4u64
+                dark[r * n + c] = edge || core
+            }
+        }
+    }
+    for i in 8u64..n - 8u64 {
+        fixed[6u64 * n + i] = true
+        fixed[i * n + 6u64] = true
+        dark[6u64 * n + i] = i % 2u64 == 0u64
+        dark[i * n + 6u64] = i % 2u64 == 0u64
+    }
+    for r in 28u64..33u64 {
+        for c in 28u64..33u64 {
+            fixed[r * n + c] = true
+            dark[r * n + c] = r == 28u64 || r == 32u64 || c == 28u64 || c == 32u64 || (r == 30u64 && c == 30u64)
+        }
+    }
+    // Format information for level L, mask 0, in both places, and the module that is always dark.
+    let format: u64 = 0x77C4u64
+    for i in 0..15u64 {
+        let on = ((format >> i) & 1u64) != 0u64
+        let (r1, c1): (u64, u64) = if i < 6u64 { (i, 8u64) } else if i < 8u64 { (i + 1u64, 8u64) } else if i == 8u64 { (8u64, 7u64) } else { (8u64, 14u64 - i) }
+        let (r2, c2): (u64, u64) = if i < 8u64 { (8u64, n - 1u64 - i) } else { (n - 15u64 + i, 8u64) }
+        fixed[r1 * n + c1] = true
+        fixed[r2 * n + c2] = true
+        dark[r1 * n + c1] = on
+        dark[r2 * n + c2] = on
+    }
+    fixed[(n - 8u64) * n + 8u64] = true
+    dark[(n - 8u64) * n + 8u64] = true
+
+    let at: u64 = 0u64
+    let right: u64 = n - 1u64
+    let up: bool = true
+    loop {
+        if right == 6u64 { right = 5u64 }
+        for step in 0..n {
+            let r = if up { n - 1u64 - step } else { step }
+            for k in 0..2u64 {
+                let c = right - k
+                if fixed[r * n + c] { continue }
+                let bit = at < words.len() * 8u64 && ((words[at / 8u64].to_u64() >> (7u64 - at % 8u64)) & 1u64) != 0u64
+                at += 1u64
+                dark[r * n + c] = bit != ((r + c) % 2u64 == 0u64)
+            }
+        }
+        up = !up
+        if right < 3u64 { break }
+        right -= 2u64
+    }
+    .Some(move dark)
+}

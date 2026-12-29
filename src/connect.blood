@@ -1,0 +1,214 @@
+/// `fruit-terminal ssh` and `fruit-terminal run`: saved servers and saved commands (`namespace fruit`).
+namespace fruit
+
+/// Runs a shell command in our own process group, so it owns the terminal (passwords, Ctrl+C).
+priv extern service CnExecSys {
+    @target(os: "linux", os: "macos")
+    priv fn system(@ptr command: [u8]) -> i32 = "system";
+}
+
+@derive(Eq, Show)
+priv struct CnServer {
+    /// `host` or `user@host`, exactly as `ssh` takes it.
+    target: str,
+    /// Empty for the usual port.
+    port: str = "",
+}
+
+/// Reads `host`, `user@host`, `user@host:port` or a pasted `ssh -p 22 user@host`. `.None` for anything that
+/// `ssh` or a shell could take as something else.
+priv fn cn_server(typed: str) -> Option<CnServer> {
+    let words: Vec<str> = Vec.new<str>()
+    for w in std.text.split(typed.trim(), " ") { if !w.is_empty() { words.push(w.clone()) } }
+    let i = 0u64
+    let port = ""
+    let target = ""
+    if words.len() > 0u64 && words[0] == "ssh" { i = 1u64 }
+    while i < words.len() {
+        if words[i] == "-p" && i + 1u64 < words.len() { port = words[i + 1u64].clone(); i += 2u64; continue }
+        if !target.is_empty() { return .None }
+        target = words[i].clone()
+        i += 1u64
+    }
+    if target.starts_with("ssh://") { target = target[6u64..target.len()].clone() }
+    let colons = 0u64
+    let last = 0u64
+    let ats = 0u64
+    for k in 0..target.len() {
+        let b = target.byte(k)
+        if b == ':' { colons += 1u64; last = k }
+        if b == '@' { ats += 1u64 }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !(plain || b == '.' || b == '-' || b == '_' || b == '@' || b == ':' || b == '%') { return .None }
+    }
+    // One colon is a port; more are an IPv6 address.
+    if colons == 1u64 {
+        port = target[last + 1u64..target.len()].clone()
+        target = target[0u64..last].clone()
+    }
+    if target.is_empty() || target.starts_with("-") || target.starts_with("@") || target.ends_with("@") || ats > 1u64 || wb_find(target, "@-") is .Some(_) { return .None }
+    if !port.is_empty() {
+        if port.len() > 5u64 { return .None }
+        let n = 0u64
+        for k in 0..port.len() { let b = port.byte(k); if b < '0' || b > '9' { return .None }; n = n * 10u64 + (b - '0').to_u64() }
+        if n == 0u64 || n > 65_535u64 { return .None }
+    }
+    .Some(CnServer { target, port })
+}
+
+priv fn cn_address(s: CnServer) -> str { if s.port.is_empty() { s.target.clone() } else { "${s.target}:${s.port}" } }
+
+/// 1 target, 2 port, 3 key file, 4 "key" to set a key up, 5 this program.
+/// The first connection asks for the password once and adds our public key on the server.
+priv const CN_SSH_SCRIPT: str = "t=$$1; p=$$2; k=$$3; mode=$$4; me=$$5
+set -- -o ServerAliveInterval=30
+[ -n \"$$p\" ] && set -- \"$$@\" -p \"$$p\"
+if [ \"$$mode\" = key ]; then
+  [ -f \"$$k\" ] && set -- \"$$@\" -i \"$$k\"
+  if ! ssh \"$$@\" -o BatchMode=yes -o ConnectTimeout=8 -- \"$$t\" exit 0 </dev/null >/dev/null 2>&1; then
+    if [ ! -f \"$$k\" ]; then
+      ssh-keygen -q -t ed25519 -N '' -C fruit-terminal -f \"$$k\" </dev/null || exit 1
+      set -- \"$$@\" -i \"$$k\"
+    fi
+    pub=$$(cat \"$$k.pub\") || exit 1
+    printf 'Setting up a key for %s, so the password is needed only this once.\\n' \"$$t\"
+    ssh \"$$@\" -o ConnectTimeout=15 -- \"$$t\" \"umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && { grep -qxF '$$pub' ~/.ssh/authorized_keys || printf '\\\\n%s\\\\n' '$$pub' >> ~/.ssh/authorized_keys; }\"
+    code=$$?
+    [ $$code = 255 ] && exit 255
+    [ $$code = 0 ] && printf 'Key saved.\\n'
+  fi
+fi
+\"$$me\" ssh --remember \"$$t$${p:+:$$p}\"
+exec ssh \"$$@\" -- \"$$t\"
+"
+
+priv fn cn_load() -> (BtConfig, BtConfigStore) needs { std.sys.Env, std.sys.Fs } { cio_load(cio_default_config_path().unwrap_or("")) }
+
+priv fn cn_quote(t: str) -> str { "'${std.text.replace(t, "'", "'\\''")}'" }
+
+/// Runs `command` with `/bin/sh` here and gives its exit code.
+priv fn cn_exec(command: str) -> u8 needs { CnExecSys, BtConsoleHost, std.sys.Stdio } {
+    if std.os.target() is .Linux | .MacOs {
+        let status = CnExecSys.system(sm_c_path(command).view_of())
+        if status >= 0i32 { return if (status & 127i32) == 0i32 { ((status >> 8i32) & 255i32).to_u8() } else { (128i32 + (status & 127i32)).to_u8() } }
+    }
+    br_fail("the command could not be started")
+}
+
+/// `fruit-terminal ssh [name or user@host[:port]] [--no-key]`.
+priv fn cn_ssh_main(words: [str]) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHost, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mode = "key"
+    let what = ""
+    let remember = false
+    for i in 1u64..words.len() {
+        if words[i] == "--no-key" { mode = "none" } else if words[i] == "--remember" { remember = true } else { if !what.is_empty() { what.push(" ") }; what.push(words[i]) }
+    }
+    let (cfg, store) = cn_load()
+    if what.is_empty() {
+        let out = ""
+        for i in 0..cfg.servers.len() { out.push("${br_plain(cfg.servers[i].chord)}  ${br_plain(cfg.servers[i].action)}\n") }
+        if out.is_empty() { out = "No saved servers yet. Connect with: fruit-terminal ssh user@host\n" }
+        return if dm_write_stdout(out) { 0u8 } else { 1u8 }
+    }
+    for i in 0..cfg.servers.len() { if cfg.servers[i].chord == what { what = cfg.servers[i].action.clone(); break } }
+    let .Some(server) = cn_server(what) else { return br_fail("write the server as user@host or user@host:port") }
+    let address = cn_address(server)
+    if remember {
+        for i in 0..cfg.servers.len() { if cfg.servers[i].action == address { return 0u8 } }
+        // Not worth stopping a connection for.
+        let _ = cio_save_field(mut store, cfg, "servers.${toml.format_toml_string(address)}", address, true)
+        return 0u8
+    }
+    if std.os.target() is .Windows { return br_fail("on Windows, connect with: ssh ${server.target}${if server.port.is_empty() { "" } else { " -p ${server.port}" }}") }
+    let dir = "${ss_dir_of(cio_default_config_path().unwrap_or(""))}/ssh"
+    let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { return br_fail("the key folder could not be made") }
+    sm_make_private(dir, 0o700)
+    let own = sm_args(std.os.current_pid().to_i32())
+    let me: str = if own.len() > 0u64 { own[0].clone() } else { "fruit-terminal" }
+    let line = "exec /bin/sh -c ${cn_quote(CN_SSH_SCRIPT)} sh"
+    for part in [server.target.clone(), server.port.clone(), "${dir}/id_ed25519", mode.clone(), me.clone()] { line.push(" ${cn_quote(part)}") }
+    cn_exec(line)
+}
+
+/// When a saved command runs by itself.
+@derive(Eq, Show, Copy)
+priv enum AuPlan {
+    Manual,
+    Start,
+    /// Seconds between runs.
+    Every(i64),
+    /// Seconds after local midnight.
+    Daily(i64),
+}
+
+priv fn au_number(t: str) -> Option<i64> {
+    if t.is_empty() || t.len() > 5u64 { return .None }
+    let n = 0i64
+    for k in 0..t.len() { let b = t.byte(k); if b < '0' || b > '9' { return .None }; n = n * 10i64 + (b - '0').to_i64() }
+    .Some(n)
+}
+
+/// Splits `every 30m: cmd`, `every 2h: cmd`, `daily 09:30: cmd` or `on start: cmd`. Anything else is a plain command.
+priv fn au_parse(text: str) -> (AuPlan, str) {
+    let whole: str = text.trim().clone()
+    let .Some(cut) = wb_find(whole, ": ") else { return (.Manual, whole) }
+    let when: str = std.text.ascii_lower_str(whole[0u64..cut].clone())
+    let cmd: str = whole[cut + 2u64..whole.len()].trim().clone()
+    if when == "on start" { return (.Start, cmd) }
+    if when.starts_with("every ") && when.len() > 7u64 {
+        let unit = when.byte(when.len() - 1u64)
+        if au_number(when[6u64..when.len() - 1u64].trim()) is .Some(n) && n > 0i64 && (unit == 'm' || unit == 'h') {
+            return (.Every(n * (if unit == 'h' { 3600i64 } else { 60i64 })), cmd)
+        }
+    }
+    if when.starts_with("daily ") {
+        let clock: str = when[6u64..when.len()].trim().clone()
+        if wb_find(clock, ":") is .Some(c) && au_number(clock[0u64..c]) is .Some(h) && au_number(clock[c + 1u64..clock.len()]) is .Some(m) && h < 24i64 && m < 60i64 {
+            return (.Daily(h * 3600i64 + m * 60i64), cmd)
+        }
+    }
+    (.Manual, whole)
+}
+
+/// Whether a run is due at `now`, `last` being the last run or when the plan was first seen (local seconds).
+priv fn au_due(plan: AuPlan, last: i64, now: i64) -> bool {
+    match plan {
+        .Every(n) => now - last >= n,
+        .Daily(at) => {
+            let today = now - now % 86_400i64 + at
+            let recent = if today <= now { today } else { today - 86_400i64 }
+            last < recent
+        }
+        _ => false,
+    }
+}
+
+/// `name = command`, as typed in the New Automation box.
+priv fn au_typed(text: str) -> Option<(str, str)> {
+    let cut = wb_find(text, "=")?
+    let name: str = ch_sanitize_title(text[0u64..cut].trim())
+    let cmd: str = br_plain(text[cut + 1u64..text.len()]).trim().clone()
+    if name.is_empty() || cmd.is_empty() { .None } else { .Some((name, cmd)) }
+}
+
+/// `fruit-terminal run [name]`: runs a saved command here, for scripts and other tools.
+priv fn cn_run_main(words: [str]) -> u8 needs { CnExecSys, BtConsoleHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let (cfg, _) = cn_load()
+    if words.len() < 2u64 {
+        let out = ""
+        for i in 0..cfg.automations.len() { out.push("${br_plain(cfg.automations[i].chord)}  ${br_plain(cfg.automations[i].action)}\n") }
+        if out.is_empty() { out = "No automations yet. Add one with New Automation in the command menu.\n" }
+        return if dm_write_stdout(out) { 0u8 } else { 1u8 }
+    }
+    let name = ""
+    for i in 1u64..words.len() { if i > 1u64 { name.push(" ") }; name.push(words[i]) }
+    for i in 0..cfg.automations.len() {
+        if cfg.automations[i].chord.eq_ignore_ascii_case(name) {
+            let (_, cmd) = au_parse(cfg.automations[i].action)
+            if std.os.target() is .Windows { return br_fail("run it from the command menu on Windows") }
+            return cn_exec(cmd)
+        }
+    }
+    br_fail("there is no automation called ${br_plain(name)}")
+}

@@ -1,0 +1,68 @@
+name: build
+on:
+  push: { branches: [main], tags: ["v*"], paths-ignore: ["site/**", "**.md"] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: true }
+env: { BLOOD_VERSION: "0.0.26" }
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang-19 lld-19 patchelf libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev mesa-vulkan-drivers libvulkan1
+          for t in clang clang++ ld.lld; do sudo ln -sf /usr/bin/$t-19 /usr/local/bin/$t; done
+          curl -fsSLo /tmp/wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-${{ matrix.arch }}-release.zip
+          sudo unzip -oq /tmp/wgpu.zip -d /usr/local && sudo ldconfig
+      - name: Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | bash -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test src/*_tests.blood
+      - run: scripts/package-linux.sh
+      - name: The packed app starts and draws
+        run: |
+          mkdir /tmp/try && tar xzf dist/*.tar.gz -C /tmp/try
+          /tmp/try/*/bin/fruit-terminal --version
+          /tmp/try/*/bin/fruit-terminal --demo --headless-mode deck --screenshot dist/picture-linux-${{ matrix.arch }}.png
+      - uses: actions/upload-artifact@v4
+        with: { name: "linux-${{ matrix.arch }}", path: "dist/*.*", if-no-files-found: error }
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
+          "$HOME\.blood\bin" >> $env:GITHUB_PATH
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
+      - shell: pwsh
+        run: blood test (Get-ChildItem src\*_tests.blood | ForEach-Object { "src/$($_.Name)" })
+      - shell: pwsh
+        run: scripts\package-windows.ps1
+      - name: The packed app starts and draws
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item dist\*.zip) "$env:RUNNER_TEMP\try"
+          $app = (Get-ChildItem "$env:RUNNER_TEMP\try" -Recurse -Filter fruit-terminal.exe).FullName
+          $p = Start-Process $app -ArgumentList '--demo','--headless-mode','deck','--screenshot',"$PWD\dist\picture-windows.png" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }
+          if (-not (Test-Path dist\picture-windows.png)) { throw "no picture" }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows-x86_64, path: "dist/*.*", if-no-files-found: error }

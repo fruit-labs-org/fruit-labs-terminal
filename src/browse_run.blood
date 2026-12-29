@@ -1,0 +1,565 @@
+/// The browser pane's loop, and `fruit-terminal open <file>` (`namespace fruit`).
+namespace fruit
+
+priv fn br_session(v: BrView) -> str { if v.active < v.tabs.len() { v.tabs[v.active].session.clone() } else { "" } }
+
+priv fn br_do(mut link: BrLink, v: BrView, method: str, params: str) -> u64 {
+    let to = br_session(v)
+    if to.is_empty() { 0u64 } else { br_send(mut link, to, method, params) }
+}
+
+priv fn br_go(mut link: BrLink, mut v: BrView, url: str) {
+    v.note = ""
+    let _ = br_do(mut link, v, "Page.navigate", "{\"url\":${br_quote(url)}}")
+}
+
+/// Sizes the page to the pane and restarts the picture.
+priv fn br_fit(mut link: BrLink, v: BrView) {
+    let (w, h) = br_page_size(v)
+    let k = (v.scale * BR_ZOOM_STEPS[v.zoom]).to_f32() / 100.0
+    let _ = br_do(mut link, v, "Emulation.setDeviceMetricsOverride", "{\"width\":${w},\"height\":${h},\"deviceScaleFactor\":${k},\"mobile\":false}")
+    let _ = br_do(mut link, v, "Page.stopScreencast", "{}")
+    let _ = br_do(mut link, v, "Page.startScreencast", "{\"format\":\"png\",\"maxWidth\":4096,\"maxHeight\":4096,\"everyNthFrame\":1}")
+}
+
+priv fn br_show_tab(mut link: BrLink, mut v: BrView, at: u64) {
+    if at >= v.tabs.len() { return }
+    if at != v.active { let _ = br_do(mut link, v, "Page.stopScreencast", "{}") }
+    v.active = at
+    v.ack = .None
+    v.dialog = ""
+    v.editing = .None
+    v.bar_dirty = true
+    let target = v.tabs[at].target.clone()
+    let _ = br_send(mut link, "", "Target.activateTarget", "{\"targetId\":${br_quote(target)}}")
+    br_fit(mut link, v)
+}
+
+priv fn br_tab_of(v: BrView, target: str) -> Option<u64> {
+    for i in 0..v.tabs.len() { if v.tabs[i].target == target { return .Some(i) } }
+    .None
+}
+
+/// Handles one message from the browser. A new picture is written to `out`.
+priv fn br_heard(mut link: BrLink, mut v: BrView, msg: str, agent: str, first: str, mut out: std.bytes.Bytes) {
+    if msg.starts_with("{\"method\":\"Page.screencastFrame\"") {
+        // `params.sessionId` is a number here; the text one at the end names the page.
+        if br_num(msg, "sessionId") is .Some(n) { v.ack = .Some(n) }
+        let mark = "\"data\":\""
+        let .Some(at) = wb_find(msg, mark) else { return }
+        let from = at + mark.len()
+        let end = std.text.find_byte_in(msg, from, msg.len(), '"')
+        let mine = br_session(v)
+        if mine.is_empty() || !msg.ends_with("\"sessionId\":\"${mine}\"}") { return }
+        out.push_str("\u{1b}[?2026h\u{1b}[2;1H")
+        br_put_png(mut out, std.bytes.of_str(msg)[from..end], 77u32, v.cols, v.rows - 1u32, true)
+        out.push_str("\u{1b}[?2026l")
+        return
+    }
+    if msg.starts_with("{\"id\":") {
+        if v.copy_id != 0u64 && msg.starts_with("{\"id\":${v.copy_id},") {
+            v.copy_id = 0u64
+            if br_str(msg, "value") is .Some(text) && !text.is_empty() {
+                out.push_str(terminal.clip_seq(text))
+                v.note = "Copied"
+                v.bar_dirty = true
+            }
+        }
+        if v.title_id != 0u64 && msg.starts_with("{\"id\":${v.title_id},") {
+            v.title_id = 0u64
+            if v.active < v.tabs.len() { v.tabs[v.active].title = br_str(msg, "value").unwrap_or("") }
+            v.bar_dirty = true
+        }
+        return
+    }
+    if msg.starts_with("{\"method\":\"Target.targetCreated\"") {
+        if br_str(msg, "type") == .Some("page") && br_str(msg, "targetId") is .Some(t) && br_tab_of(v, t) is .None {
+            let _ = br_send(mut link, "", "Target.attachToTarget", "{\"targetId\":${br_quote(t)},\"flatten\":true}")
+        }
+    } else if msg.starts_with("{\"method\":\"Target.attachedToTarget\"") {
+        let .Some(s) = br_str(msg, "sessionId") else { return }
+        let .Some(t) = br_str(msg, "targetId") else { return }
+        if br_str(msg, "type") != .Some("page") || !(br_tab_of(v, t) is .None) { return }
+        v.tabs.push(BrTab { target: t, session: s, url: br_str(msg, "url").unwrap_or("") })
+        let at = v.tabs.len() - 1u64
+        let one = v.tabs[at].session.clone()
+        let _ = br_send(mut link, one, "Page.enable", "{}")
+        if !agent.is_empty() { let _ = br_send(mut link, one, "Emulation.setUserAgentOverride", "{\"userAgent\":${br_quote(agent)}}") }
+        br_show_tab(mut link, mut v, at)
+        if at == 0u64 && first != "about:blank" { br_go(mut link, mut v, first) } else if v.tabs[at].url == "about:blank" { v.editing = .Some("") }
+    } else if msg.starts_with("{\"method\":\"Target.targetInfoChanged\"") {
+        if br_str(msg, "targetId") is .Some(t) && br_tab_of(v, t) is .Some(i) {
+            v.tabs[i].url = br_str(msg, "url").unwrap_or("")
+            v.tabs[i].title = br_str(msg, "title").unwrap_or("")
+            v.bar_dirty = true
+        }
+    } else if msg.starts_with("{\"method\":\"Target.targetDestroyed\"") {
+        if br_str(msg, "targetId") is .Some(t) && br_tab_of(v, t) is .Some(i) {
+            let _ = v.tabs.try_remove(i)
+            if v.tabs.is_empty() { v.quit = true; return }
+            if v.active > i || v.active >= v.tabs.len() { v.active -= 1u64 }
+            let now = v.active
+            br_show_tab(mut link, mut v, now)
+        }
+    } else if msg.starts_with("{\"method\":\"Page.frameStartedLoading\"") || msg.starts_with("{\"method\":\"Page.frameStoppedLoading\"") {
+        if br_str(msg, "frameId") is .Some(f) && br_tab_of(v, f) is .Some(i) {
+            v.tabs[i].loading = msg.starts_with("{\"method\":\"Page.frameStartedLoading\"")
+            if !v.tabs[i].loading && i == v.active { v.title_id = br_do(mut link, v, "Runtime.evaluate", "{\"expression\":\"document.title\",\"returnByValue\":true}") }
+            v.bar_dirty = true
+        }
+    } else if msg.starts_with("{\"method\":\"Page.javascriptDialogOpening\"") {
+        v.dialog = br_str(msg, "message").unwrap_or("The page asks to continue")
+        v.bar_dirty = true
+    } else if msg.starts_with("{\"method\":\"Browser.downloadWillBegin\"") {
+        v.note = "Downloads are turned off here: ${br_str(msg, "suggestedFilename").unwrap_or("file")}"
+        v.bar_dirty = true
+    }
+}
+
+priv fn br_press(mut link: BrLink, v: BrView, name: str, vk: u32, mods: u32, text: str, commands: str) {
+    let t: str = if text.is_empty() { "" } else { ",\"text\":${br_quote(text)}" }
+    let c: str = if commands.is_empty() { "" } else { ",\"commands\":[\"${commands}\"]" }
+    let base = "\"key\":${br_quote(name)},\"code\":${br_quote(br_code(name))},\"windowsVirtualKeyCode\":${vk},\"modifiers\":${mods}"
+    let _ = br_do(mut link, v, "Input.dispatchKeyEvent", "{\"type\":\"${if text.is_empty() { "rawKeyDown" } else { "keyDown" }}\",${base}${t}${c}}")
+    let _ = br_do(mut link, v, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",${base}}")
+}
+
+/// The physical key name a page may look at.
+priv fn br_code(name: str) -> str {
+    if name.len() == 1u64 {
+        let b = name.byte(0u64)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return "Key${std.text.ascii_upper_str(name)}" }
+        if b >= '0' && b <= '9' { return "Digit${name}" }
+        if b == ' ' { return "Space" }
+        return ""
+    }
+    name.clone()
+}
+
+priv fn br_back(mut link: BrLink, v: BrView, forward: bool) {
+    let _ = br_do(mut link, v, "Runtime.evaluate", if forward { "{\"expression\":\"history.forward()\"}" } else { "{\"expression\":\"history.back()\"}" })
+}
+
+priv fn br_zoom(mut link: BrLink, mut v: BrView, to: u64) {
+    v.zoom = std.num.min(to, BR_ZOOM_STEPS.len() - 1u64)
+    v.note = "Zoom ${BR_ZOOM_STEPS[v.zoom]}%"
+    v.bar_dirty = true
+    br_fit(mut link, v)
+}
+
+priv fn br_act(mut link: BrLink, mut v: BrView, input: BrInput, now_ns: u64) {
+    if input is .Focus(on) { v.focused = on; return }
+    v.input_ns = now_ns
+    if !v.dialog.is_empty() {
+        if input is .Key { name, .. } && (name == "Enter" || name == "Escape") {
+            let _ = br_do(mut link, v, "Page.handleJavaScriptDialog", if name == "Enter" { "{\"accept\":true}" } else { "{\"accept\":false}" })
+            v.dialog = ""
+            v.bar_dirty = true
+        }
+        return
+    }
+    if !v.note.is_empty() && !(input is .Mouse { moved: true, .. }) { v.note = ""; v.bar_dirty = true }
+    if v.editing is .Some(old) {
+        let text: str = old.clone()
+        let handled = true
+        match input {
+            .Text(t) => text.push(t),
+            .Paste(t) => text.push(br_plain(t)),
+            .Ctrl('u') => text = "",
+            .Ctrl('q') => v.quit = true,
+            .Key { name, .. } => {
+                if name == "Backspace" {
+                    let end = text.len()
+                    while end > 0u64 { end -= 1u64; if (text.byte(end) & 0xC0u8) != 0x80u8 { break } }
+                    text = text[0u64..end].clone()
+                } else if name == "Enter" {
+                    v.editing = .None
+                    v.bar_dirty = true
+                    br_go(mut link, mut v, br_address(text))
+                    return
+                } else if name == "Escape" { v.editing = .None; v.bar_dirty = true; return }
+            }
+            _ => handled = false,
+        }
+        if handled { v.editing = .Some(text); v.bar_dirty = true; return }
+    }
+    match input {
+        .Text(t) => {
+            if t.len() == 1u64 {
+                let b = t.byte(0u64)
+                let vk: u32 = if b >= 'a' && b <= 'z' { (b - 32u8).to_u32() } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' { b.to_u32() } else { 0u32 }
+                br_press(mut link, v, t, vk, if b >= 'A' && b <= 'Z' { 8u32 } else { 0u32 }, t, "")
+            } else { let _ = br_do(mut link, v, "Input.insertText", "{\"text\":${br_quote(t)}}") }
+        }
+        .Paste(t) => { let _ = br_do(mut link, v, "Input.insertText", "{\"text\":${br_quote(t)}}") }
+        .Key { name, vk, mods } => {
+            if mods == 1u32 && name == "ArrowLeft" { br_back(mut link, v, false) }
+            else if mods == 1u32 && name == "ArrowRight" { br_back(mut link, v, true) }
+            else if name == "F5" { let _ = br_do(mut link, v, "Page.reload", "{}") }
+            else { br_press(mut link, v, name, vk, mods, if name == "Enter" { "\r" } else { "" }, "") }
+        }
+        .Ctrl(c) => match c {
+            'q' => v.quit = true,
+            'l' => { v.editing = .Some(""); v.bar_dirty = true }
+            'r' => { let _ = br_do(mut link, v, "Page.reload", "{}") }
+            't' => { let _ = br_send(mut link, "", "Target.createTarget", "{\"url\":\"about:blank\"}") }
+            'w' => { let id = if v.active < v.tabs.len() { v.tabs[v.active].target.clone() } else { "" }; let _ = br_send(mut link, "", "Target.closeTarget", "{\"targetId\":${br_quote(id)}}") }
+            'n' => { let next = (v.active + 1u64) % std.num.max(v.tabs.len(), 1u64); br_show_tab(mut link, mut v, next) }
+            'c' => v.copy_id = br_do(mut link, v, "Runtime.evaluate", "{\"expression\":\"String(getSelection())\",\"returnByValue\":true}"),
+            'a' => br_press(mut link, v, "a", 65u32, 2u32, "", "selectAll"),
+            'x' => br_press(mut link, v, "x", 88u32, 2u32, "", "cut"),
+            'z' => br_press(mut link, v, "z", 90u32, 2u32, "", "undo"),
+            'y' => br_press(mut link, v, "y", 89u32, 2u32, "", "redo"),
+            'o' => { let z = v.zoom.saturating_sub(1u64); br_zoom(mut link, mut v, z) }
+            'p' => { let z = v.zoom + 1u64; br_zoom(mut link, mut v, z) }
+            _ => {}
+        },
+        .Wheel { x, y, dx, dy, mods } => {
+            if (mods & 2u32) != 0u32 { let z = if dy < 0i32 { v.zoom + 1u64 } else { v.zoom.saturating_sub(1u64) }; br_zoom(mut link, mut v, z); return }
+            let .Some((px, py)) = br_page_point(v, x, y) else { return }
+            let _ = br_do(mut link, v, "Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${px},\"y\":${py},\"deltaX\":${dx * 60i32},\"deltaY\":${dy * 60i32},\"modifiers\":${mods}}")
+        }
+        .Mouse { x, y, button, mods, up, moved } => {
+            let .Some((px, py)) = br_page_point(v, x, y) else {
+                if !up && !moved && button == 0u32 { br_bar_click(mut link, mut v, (x.to_f32() / v.cell_w).to_u64()) }
+                return
+            }
+            let (name, bit): (str, u32) = match button { 0u32 => ("left", 1u32), 1u32 => ("middle", 4u32), 2u32 => ("right", 2u32), _ => ("none", 0u32) }
+            if !moved && !up {
+                let near = x + 8u32 > v.click_x && x < v.click_x + 8u32 && y + 8u32 > v.click_y && y < v.click_y + 8u32
+                v.clicks = if near && now_ns.saturating_sub(v.click_ns) < 400_000_000u64 { v.clicks % 3u32 + 1u32 } else { 1u32 }
+                v.click_ns = now_ns
+                v.click_x = x
+                v.click_y = y
+                v.buttons = v.buttons | bit
+                v.editing = .None
+            }
+            if up { v.buttons = v.buttons & (7u32 ^ (bit & 7u32)) }
+            let kind = if moved { "mouseMoved" } else if up { "mouseReleased" } else { "mousePressed" }
+            let count = if moved { 0u32 } else { v.clicks }
+            let _ = br_do(mut link, v, "Input.dispatchMouseEvent", "{\"type\":\"${kind}\",\"x\":${px},\"y\":${py},\"button\":\"${name}\",\"buttons\":${v.buttons},\"clickCount\":${count},\"modifiers\":${mods}}")
+        }
+        .Resized | .Focus(_) => {}
+    }
+}
+
+/// A click on the address row, `at` being the column.
+priv fn br_bar_click(mut link: BrLink, mut v: BrView, at: u64) {
+    let cols = v.cols.to_u64()
+    if at < 3u64 { br_back(mut link, v, false) }
+    else if at < 6u64 { br_back(mut link, v, true) }
+    else if at < 9u64 { let _ = br_do(mut link, v, "Page.reload", "{}") }
+    else if at + 3u64 >= cols { v.quit = true }
+    else if at + 6u64 >= cols { br_act(mut link, mut v, .Ctrl('t'), 0u64) }
+    else if v.tabs.len() > 1u64 && at + 11u64 >= cols { br_act(mut link, mut v, .Ctrl('n'), 0u64) }
+    else { v.editing = .Some(if v.active < v.tabs.len() && v.tabs[v.active].url != "about:blank" { v.tabs[v.active].url.clone() } else { "" }) }
+    v.bar_dirty = true
+}
+
+priv fn br_measure(mut v: BrView, size: terminal.Winsize) {
+    v.cols = std.num.max(size.ws_col.to_u32(), 20u32)
+    v.rows = std.num.max(size.ws_row.to_u32(), 4u32)
+    let (w, h) = (size.ws_xpixel.to_f32() / v.cols.to_f32(), size.ws_ypixel.to_f32() / v.rows.to_f32())
+    v.cell_w = if w >= 3.0 { w } else { 8.0 }
+    v.cell_h = if h >= 5.0 { h } else { 16.0 }
+    // Sharp screens report more pixels for a cell.
+    v.scale = if v.cell_h >= 27.0 { 2u32 } else { 1u32 }
+    v.bar_dirty = true
+}
+
+/// The size of the terminal window, before anything is changed in it.
+priv fn br_window() -> terminal.Winsize needs { std.os.Libc, terminal.HostSys } {
+    let probe = terminal.Host.from_fds(0i32, 1i32)
+    let size = probe.size()
+    provide { std.os.ExitCleanup } { let _ = terminal.Host.close(move probe) }
+    size
+}
+
+/// Takes the first free profile, so two panes never write the same cookies at once.
+priv fn br_profile(dir: str) -> Option<(str, u64)> needs { FtMacSys, std.sys.Fs, std.sys.Process } {
+    for i in 1u64..9u64 {
+        let path = if i == 1u64 { "${dir}/browser" } else { "${dir}/browser-${i}" }
+        let lock = "${path}/in-use"
+        let holder: str = match cio_read_text_bounded(lock, "") { .Ok(t) => t.trim().clone(), _ => "" }
+        let pid = br_num("\"p\":${holder}", "p").unwrap_or(0u64)
+        let alive: bool = pid != 0u64 && (try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false })
+        if alive { continue }
+        let made: bool = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+        if !made { return .None }
+        sm_make_private(path, 0o700)
+        if !ss_write(lock, "${std.sys.Process.pid()}") { return .None }
+        return .Some((path, i))
+    }
+    .None
+}
+
+priv fn br_fail(why: str) -> u8 needs { BtConsoleHost, std.sys.Stdio } {
+    bt_write_fatal_stderr("fruit-terminal: ${why}\n")
+    1u8
+}
+
+/// Runs the browser pane on `url` until it is closed.
+priv fn br_run(url: str, private_mode: bool) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHost, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.os.target() is .Windows { return br_fail("the browser pane is not ready on Windows yet. Use: fruit-terminal read <url>") }
+    if !std.sys.Stdio.is_tty(1i32) { return br_fail("the browser needs a terminal window") }
+    let .Some(program) = en_program() else { return 1u8 }
+    let dir = ss_dir_of(cio_default_config_path().unwrap_or(""))
+    let temp = "${std.sys.temp_dir()}/fruit-terminal-private-${std.sys.Process.pid()}"
+    let (profile, slot): (str, u64) = if private_mode { (temp.clone(), 1u64) } else {
+        let .Some(found) = br_profile(dir) else { return br_fail("the browser's folder could not be opened") }
+        found
+    }
+    defer {
+        let _ = try { if private_mode { std.sys.Fs.remove_tree(temp)? } else { std.sys.Fs.remove("${profile}/in-use")? }; true } catch { std.sys.IoError { .. } => false }
+    }
+    let v = BrView {}
+    br_measure(mut v, br_window())
+    // Without this the pictures come at half the size of a sharp screen.
+    match br_launch(program, profile, ["--autoplay-policy=no-user-gesture-required", "--force-device-scale-factor=${v.scale}"]) {
+        .Err(why) => br_fail(why),
+        .Ok(started) => {
+            let link = move started
+            let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+            if slot > 1u64 { v.note = "Another browser pane is open, so this one has its own cookies" }
+            let _ = host.write(b"\x1b[?1004h\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?2004h\x1b[?25l\x1b[2J")
+            br_loop(mut link, mut host, mut v, url)
+            // A browser that stops on its own comes back on the same page, but not again and again.
+            let tries = 5u64
+            while link.ended && !v.quit && host.is_tty() && tries > 0u64 {
+                tries -= 1u64
+                let back = if v.active < v.tabs.len() { v.tabs[v.active].url.clone() } else { url.clone() }
+                let .Ok(fresh) = br_launch(program, profile, ["--autoplay-policy=no-user-gesture-required", "--force-device-scale-factor=${v.scale}"]) else { break }
+                let old = std.mem.replace(mut link, move fresh)
+                br_close(move old)
+                v = BrView { cols: v.cols, rows: v.rows, cell_w: v.cell_w, cell_h: v.cell_h, scale: v.scale, zoom: v.zoom, focused: v.focused, note: "The browser restarted" }
+                let _ = host.write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J")
+                br_loop(mut link, mut host, mut v, if back.is_empty() { "about:blank" } else { back })
+            }
+            let _ = host.write(b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?25h")
+            let _ = terminal.Host.close(move host)
+            let broke = link.ended && !v.quit
+            br_close(move link)
+            if broke { br_fail("the browser stopped") } else { 0u8 }
+        }
+    }
+}
+
+priv fn br_loop(mut link: BrLink, mut host: terminal.Host, mut v: BrView, first: str) needs { terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Clock } {
+    br_measure(mut v, host.size())
+    let version = br_send(mut link, "", "Browser.getVersion", "{}")
+    let _ = br_send(mut link, "", "Browser.setDownloadBehavior", "{\"behavior\":\"deny\",\"eventsEnabled\":true}")
+    let agent = ""
+    let typed = std.bytes.Bytes.new()
+    let typed_ns = 0u64
+    let busy_ns = std.sys.Clock.now()
+    let size_ns = busy_ns
+    let buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+    while !v.quit && !link.ended && host.is_tty() {
+        let now = std.sys.Clock.now()
+        // Quick while something happens, relaxed when the page and the person are still.
+        let wait: u64 = if now.saturating_sub(busy_ns) < 1_500_000_000u64 { 6_000_000u64 } else { 30_000_000u64 }
+        let out = std.bytes.Bytes.new()
+        let left = 64u64
+        while left > 0u64 {
+            let .Some(msg) = br_next(mut link, if left == 64u64 { wait } else { 0u64 }) else { break }
+            left -= 1u64
+            if msg.starts_with("{\"id\":${version},") {
+                // This is a browser a person drives, so it names itself like the program it is.
+                agent = std.text.replace(br_str(msg, "userAgent").unwrap_or(""), "HeadlessChrome", "Chrome")
+                let _ = br_send(mut link, "", "Target.setDiscoverTargets", "{\"discover\":true}")
+                continue
+            }
+            if msg.starts_with("{\"method\":\"Page.screencastFrame\"") {
+                // Only the newest picture is worth drawing.
+                out.clear()
+            }
+            br_heard(mut link, mut v, msg, agent, first, mut out)
+        }
+        if v.ack is .Some(n) && now >= v.ack_ns.saturating_add(br_frame_gap(v, now)) {
+            v.ack = .None
+            v.ack_ns = now
+            let _ = br_do(mut link, v, "Page.screencastFrameAck", "{\"sessionId\":${n}}")
+        }
+        let got = host.read(std.perf.now_ns() + 1u64, mut buf.items.slice_mut(0u64, 65_536u64))
+        if got > 0i64 { typed.push_bytes(buf.view_of()[0u64..got.to_u64()]); typed_ns = now; busy_ns = now }
+        let used = 0u64
+        let moves: Option<BrInput> = .None
+        loop {
+            let (input, n) = br_input(typed.view_of()[used..typed.len()], now.saturating_sub(typed_ns) > 40_000_000u64)
+            if n == 0u64 { break }
+            used += n
+            let .Some(one) = input else { continue }
+            if one is .Mouse { moved: true, .. } { moves = .Some(one); continue }
+            if moves is .Some(m) { br_act(mut link, mut v, m, now); moves = .None }
+            br_act(mut link, mut v, one, now)
+        }
+        // A burst of pointer moves counts as one.
+        if moves is .Some(m) { br_act(mut link, mut v, m, now) }
+        if used > 0u64 {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(typed.view_of()[used..typed.len()])
+            typed = move rest
+        }
+        if now.saturating_sub(size_ns) > 200_000_000u64 {
+            size_ns = now
+            let size = host.size()
+            if size.ws_col.to_u32() != v.cols || size.ws_row.to_u32() != v.rows {
+                br_measure(mut v, size)
+                out.push_str("\u{1b}[2J")
+                br_fit(mut link, v)
+            }
+        }
+        if v.bar_dirty { v.bar_dirty = false; out.push_str(br_bar(v)) }
+        if out.len() > 0u64 && !host.write(out.view_of()) { break }
+    }
+}
+
+/// `fruit-terminal browse [address] [--private]`.
+priv fn br_main(words: [str]) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHost, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let private_mode = false
+    let text = ""
+    for i in 1u64..words.len() {
+        if words[i] == "--private" { private_mode = true } else if words[i].starts_with("--") {
+            bt_write_fatal_stderr("usage: fruit-terminal browse [address or search] [--private]\n")
+            return 2u8
+        } else { if !text.is_empty() { text.push(" ") }; text.push(words[i]) }
+    }
+    br_run(br_address(text), private_mode)
+}
+
+/// How `open` shows a file.
+@derive(Eq, Show, Copy)
+priv enum OpKind { Picture, Page, Document, Text, Other }
+
+priv fn op_kind(path: str, head: [u8]) -> OpKind {
+    let lower = std.text.ascii_lower_str(path)
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".tga", ".qoi", ".ppm", ".heic", ".heif", ".ico", ".icns"] { if lower.ends_with(e) { return .Picture } }
+    for e in [".pdf", ".svg", ".html", ".htm", ".avif", ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac", ".mp4", ".m4v", ".mov", ".webm"] { if lower.ends_with(e) { return .Page } }
+    for e in [".docx", ".doc", ".rtf", ".odt", ".pages"] { if lower.ends_with(e) { return .Document } }
+    let odd = 0u64
+    for i in 0..head.len() { if head[i] == 0u8 { return .Other } else if head[i] < 32u8 && !(head[i] == 9u8 || head[i] == 10u8 || head[i] == 13u8 || head[i] == 27u8 || head[i] == 12u8) { odd += 1u64 } }
+    if odd > 2u64 + head.len() / 50u64 { .Other } else { .Text }
+}
+
+/// File text for the terminal: everything but control codes, so a file cannot drive the terminal.
+priv fn op_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 13u8 { continue }
+        if b >= 32u8 && b != 127u8 || b == 10u8 || b == 9u8 { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn op_hex(raw: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(raw.len(), 512u64)
+    let row = 0u64
+    while row < n {
+        for i in 0u64..16u64 {
+            if row + i < n { let b = raw[row + i]; out.push_byte(hex.byte((b >> 4u8).to_u64())); out.push_byte(hex.byte((b & 15u8).to_u64())) } else { out.push_str("  ") }
+            out.push_byte(' ')
+        }
+        out.push_byte(' ')
+        for i in 0u64..16u64 { if row + i < n { let b = raw[row + i]; out.push_byte(if b >= 32u8 && b < 127u8 { b } else { '.' }) } }
+        out.push_byte('\n')
+        row += 16u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The size a `w` by `h` picture gets inside `max_w` by `max_h`, never larger than it is.
+priv fn op_fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 { return (1u32, 1u32) }
+    let k = std.f32.min(1.0, std.f32.min(max_w.to_f32() / w.to_f32(), max_h.to_f32() / h.to_f32()))
+    (std.num.max((w.to_f32() * k).to_u32(), 1u32), std.num.max((h.to_f32() * k).to_u32(), 1u32))
+}
+
+/// Draws a picture in the text, or says why it cannot.
+priv fn op_picture(raw: [u8]) -> std.Result<str, str> needs { std.os.Libc, terminal.HostSys } {
+    let pic: image.Image = try { image.decode(raw, image.Caps.default())? } catch { _ => return .Err("This picture could not be read.") }
+    let v = BrView {}
+    br_measure(mut v, br_window())
+    let (w, h) = op_fit(pic.w, pic.h, (v.cols.to_f32() * v.cell_w).to_u32(), ((v.rows - 2u32).to_f32() * v.cell_h).to_u32())
+    let small: Vec<u8> = try {
+        if w == pic.w && h == pic.h { image.png_encode(pic)? } else { image.png_encode(image.resize(pic, w, h)?)? }
+    } catch { _ => return .Err("This picture could not be read.") }
+    let cols = std.num.max(std.f32.ceil(w.to_f32() / v.cell_w).to_u32(), 1u32)
+    let rows = std.num.max(std.f32.ceil(h.to_f32() / v.cell_h).to_u32(), 1u32)
+    let out = std.bytes.Bytes.new()
+    // Every picture keeps its own number, so earlier ones stay in the scrollback.
+    let id = 1_000u32 + (std.hash.fnv1a(raw) % 1_000_000u64).to_u32()
+    br_put_png(mut out, std.bytes.of_str(std.enc.base64_str(small.view_of(), .Standard)), id, cols, rows, false)
+    out.push_str("\n${pic.w} × ${pic.h}")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn op_convert(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    // It drops the output unless told otherwise.
+    cmd.stdout = std.sys.Stream.Capture
+    try { .Some(std.sys.Process.run(cmd)?.stdout) } catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => .None }
+}
+
+/// `fruit-terminal open <file or address>`.
+priv fn op_main(words: [str]) -> u8 needs { CnExecSys, FtMacSys, BtConsoleHost, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } {
+    let here_now = words.len() == 3u64 && words[1] == "--here"
+    if words.len() != (if here_now { 3u64 } else { 2u64 }) || words[words.len() - 1u64].starts_with("--") {
+        bt_write_fatal_stderr("usage: fruit-terminal open [--here] <file or web address>\n")
+        return 2u8
+    }
+    let name = words[words.len() - 1u64].clone()
+    if !here_now && (name.starts_with("http://") || name.starts_with("https://")) && op_ask_tab(name) { return 0u8 }
+    if name.starts_with("http://") || name.starts_with("https://") { return br_run(br_address(name), false) }
+    let is_mac = std.os.target() is .MacOs
+    let path: str = if name.starts_with("/") || (std.os.target() is .Windows) { name.clone() } else {
+        let here: str = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => "." }
+        "${here}/${name}"
+    }
+    let info: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(stat) = info else { return br_fail("there is no file ${br_plain(name)}") }
+    if stat.kind is .Dir { return br_fail("${br_plain(name)} is a folder") }
+    if !(stat.kind is .File) { return br_fail("${br_plain(name)} is not a normal file") }
+    if !here_now && op_ask_tab(path) { return 0u8 }
+    let limit = 134_217_728u64
+    let kind0 = op_kind(path, [])
+    let address = "file://${br_percent(path, true)}"
+    if kind0 is .Page { return br_run(address, true) }
+    if stat.len > limit { return br_fail("${br_plain(name)} is too large to show (${ft_fmt_bytes(stat.len)})") }
+    let raw: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(path, limit)? } catch { std.sys.IoError { .. } => return br_fail("${br_plain(name)} could not be read") }
+    let text: str = match op_kind(path, raw.view_of()[0u64..std.num.min(raw.len(), 65_536u64)]) {
+        .Picture => {
+            match op_picture(raw.view_of()) {
+                .Ok(t) => "${t}  ${ft_fmt_bytes(stat.len)}",
+                .Err(why) => {
+                    if !is_mac { return br_fail(why) }
+                    // Apple's own converter reads the formats we do not, such as HEIC.
+                    let png = "${std.sys.temp_dir()}/fruit-terminal-${std.sys.Process.pid()}.png"
+                    defer { let _ = try { std.sys.Fs.remove(png)?; true } catch { std.sys.IoError { .. } => false } }
+                    if op_convert(["/usr/bin/sips", "-s", "format", "png", path.clone(), "--out", png.clone()]) is .None { return br_fail(why) }
+                    let made: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(png, limit)? } catch { std.sys.IoError { .. } => return br_fail(why) }
+                    match op_picture(made.view_of()) { .Ok(t) => "${t}  ${ft_fmt_bytes(stat.len)}", .Err(e) => return br_fail(e) }
+                }
+            }
+        }
+        .Document => {
+            if !is_mac { return br_fail("this document type can only be read on a Mac") }
+            let .Some(t) = op_convert(["/usr/bin/textutil", "-convert", "txt", "-stdout", path.clone()]) else { return br_fail("this document could not be read") }
+            op_text(std.bytes.of_str(t))
+        }
+        .Other => "${br_plain(name)}  ${ft_fmt_bytes(stat.len)}, not a type that can be shown. It starts with:\n${op_hex(raw.view_of())}",
+        _ => op_text(raw.view_of()),
+    }
+    if dm_write_stdout("${text}\n") { 0u8 } else { 1u8 }
+}
+
+/// Inside Fruit Terminal a file gets a tab of its own, next to the one you typed in. False when
+/// this is another terminal, a pipe or a script's output.
+priv fn op_ask_tab(what: str) -> bool needs { BtConsoleHost, terminal.HostSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Env.var("TERM_PROGRAM") != .Some("FruitTerminal") || br_window().ws_col == 0u16 || what.len() > 900u64 || br_plain(what) != what || what.contains(";") { return false }
+    let config = cio_default_config_path().unwrap_or("")
+    let key: str = match cio_read_text_bounded("${ss_dir_of(config)}/open.key", "") { .Ok(t) => t.trim().clone(), _ => return false }
+    key.len() == 26u64 && dm_write_stdout("\u{1B}]777;notify;fruit-open:${key};${what}\u{07}")
+}
