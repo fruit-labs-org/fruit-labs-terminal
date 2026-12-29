@@ -1,0 +1,35 @@
+# Starts the Mac apps of a release on real Macs. Run by hand: gh workflow run try-release.yml -f tag=v0.1.1
+name: try-release
+on:
+  workflow_dispatch:
+    inputs: { tag: { required: true, type: string } }
+permissions: { contents: read }
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15-intel, arch: x86_64 }
+          - { os: macos-15, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ inputs.tag }}", ARCH: "${{ matrix.arch }}" }
+    steps:
+      - name: The app from the .dmg starts and draws
+        run: |
+          uname -m; sysctl -n machdep.cpu.brand_string; sw_vers -productVersion
+          mkdir dist picture && gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D dist -p "*macos-$ARCH*"
+          (cd dist && for f in *.sha256; do shasum -a 256 -c "$f"; done)
+          hdiutil attach -quiet -nobrowse -mountpoint "$PWD/vol" dist/*.dmg
+          ditto "vol/Fruit Terminal.app" "Fruit Terminal.app" && hdiutil detach -quiet vol
+          app="$PWD/Fruit Terminal.app"; bin="$app/Contents/MacOS/fruit-terminal"
+          codesign --verify --deep --strict "$app"; test "$(lipo -archs "$bin")" = "$ARCH"
+          "$bin" --version
+          "$bin" --demo --headless-mode deck --screenshot "picture/demo-$ARCH.png"
+          "$bin" --cmd 'echo real shell on $(uname -m); sleep 3' --screenshot "picture/shell-$ARCH.png"
+          open -n "$app"; sleep 10; pgrep -fl "MacOS/fruit-terminal"
+          screencapture -x "picture/screen-$ARCH.png" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: "pictures-${{ matrix.arch }}", path: picture, if-no-files-found: warn }
