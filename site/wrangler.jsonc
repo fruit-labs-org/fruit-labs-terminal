@@ -3,5 +3,6 @@
   "name": "fruit-labs-terminal",
   "compatibility_date": "2026-11-01",
   "routes": [{ "pattern": "terminal.fruitlabs.online", "custom_domain": true }],
-  "assets": { "directory": "public", "not_found_handling": "404-page" }
+  "main": "worker.js",
+  "assets": { "directory": "public", "binding": "ASSETS", "not_found_handling": "404-page", "run_worker_first": ["/assets/film.mp4"] }
 }
