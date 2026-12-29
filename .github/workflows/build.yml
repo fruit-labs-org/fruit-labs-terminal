@@ -52,7 +52,7 @@ jobs:
           Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
           & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-          # The LLVM 20 on this machine has headers that Blood refuses.
+          # The LLVM version the Windows build was first tested with.
           $zip = "$env:RUNNER_TEMP\llvm.tar.zst"; $llvm = "$env:RUNNER_TEMP\llvm"
           curl.exe -fsSL --retry 3 -o $zip https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.zst
           if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322') { throw 'LLVM: wrong checksum' }
@@ -61,8 +61,9 @@ jobs:
           & "$llvm\bin\clang.exe" --version
           "$llvm\bin" >> $env:GITHUB_PATH
           "BLOOD_CC=$llvm\bin\clang.exe" >> $env:GITHUB_ENV
+          # SDK 26100 pulls inline assembly into wchar.h in C23, and Blood refuses that in packages.
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" 10.0.22621.0 >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - shell: pwsh
         run: |
           $big = '^(chrome|main|transport)'
@@ -79,7 +80,7 @@ jobs:
           Invoke-WebRequest https://blood-lang.org/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
           & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD_VERSION
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-          # The LLVM 20 on this machine has headers that Blood refuses.
+          # The LLVM version the Windows build was first tested with.
           $zip = "$env:RUNNER_TEMP\llvm.tar.zst"; $llvm = "$env:RUNNER_TEMP\llvm"
           curl.exe -fsSL --retry 3 -o $zip https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.7/clang%2Bllvm-23.1.7-x86_64-pc-windows-msvc.tar.zst
           if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322') { throw 'LLVM: wrong checksum' }
@@ -88,8 +89,9 @@ jobs:
           & "$llvm\bin\clang.exe" --version
           "$llvm\bin" >> $env:GITHUB_PATH
           "BLOOD_CC=$llvm\bin\clang.exe" >> $env:GITHUB_ENV
+          # SDK 26100 pulls inline assembly into wchar.h in C23, and Blood refuses that in packages.
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" 10.0.22621.0 >nul && set" | Where-Object { $_ -match '^(INCLUDE|LIB|LIBPATH|VCToolsRedistDir|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=' } | ForEach-Object { $_ >> $env:GITHUB_ENV }
       - shell: pwsh
         run: scripts\package-windows.ps1
       - name: The packed app starts and draws
