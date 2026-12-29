@@ -568,7 +568,63 @@ priv fn ft_overview_settle(mut m: BtWinModel) {
     m.dirty = true
 }
 
+/// The text of the open field, if one is open.
+priv fn ft_field_text(m: BtWinModel) -> Option<str> {
+    match m.overlay {
+        .Rename { text, .. } => .Some(text.clone()),
+        .Overview { find, .. } => .Some(find.clone()),
+        .Palette { query, .. } => .Some(query.clone()),
+        _ => .None,
+    }
+}
+
+priv fn ft_field_clear(mut m: BtWinModel) {
+    m.field_all = false
+    let prev: BtOverlay = std.mem.replace(mut m.overlay, BtOverlay.None)
+    match move prev {
+        .Rename { target, .. } => m.overlay = .Rename { target, text: "" },
+        .Overview { selected, .. } => {
+            m.overlay = .Overview { selected, find: "" }
+            ft_overview_settle(mut m)
+        },
+        .Palette { .. } => {
+            m.palette_filtered = km_filter_palette(m.palette_entries.view_of(), "")
+            m.overlay = .Palette { query: "", selected: 0u64 }
+        },
+        other => m.overlay = move other,
+    }
+    m.dirty = true
+}
+
+/// Select all, and what a key does to the selected text. `cmd` is Command on a Mac and Ctrl elsewhere.
+/// Gives back whether the key was used, and the text to put on the clipboard.
+priv fn ft_field_key(mut m: BtWinModel, key: i32, cmd: bool) -> (bool, Option<str>) {
+    let .Some(text) = ft_field_text(m) else { return (false, .None) }
+    if cmd && (key == 97i32 || key == 65i32) {
+        m.field_all = !text.is_empty()
+        m.dirty = true
+        return (true, .None)
+    }
+    if !m.field_all { return (false, .None) }
+    if cmd && (key == 99i32 || key == 67i32) { return (true, .Some(text)) }
+    if cmd && (key == 120i32 || key == 88i32) {
+        ft_field_clear(mut m)
+        return (true, .Some(text))
+    }
+    if key == ui.engine.HOST_KEY_BACKSPACE || key == ui.engine.HOST_KEY_DELETE {
+        ft_field_clear(mut m)
+        return (true, .None)
+    }
+    if key == ui.engine.HOST_KEY_LEFT || key == ui.engine.HOST_KEY_RIGHT || key == ui.engine.HOST_KEY_HOME || key == ui.engine.HOST_KEY_END {
+        m.field_all = false
+        m.dirty = true
+        return (true, .None)
+    }
+    (false, .None)
+}
+
 priv fn ft_rename_type(mut win: BtWin, add: str) {
+    if win.model.field_all { ft_field_clear(mut win.model) }
     let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
     match move prev { .Rename { target, text } => {
         let next: str = if text.len() + add.len() <= (if target is .Session(_) | .Group(_) | .Find { 80u64 } else { 4000u64 }) { std.text.concat(text, add) } else { text.clone() }

@@ -1,7 +1,7 @@
 /// Fruit Terminal: a native GPU terminal for running many coding agents (`fruit.main`).
 Package {
     name: "fruit"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "fruit.main"
     toolchain: "0.0.26"

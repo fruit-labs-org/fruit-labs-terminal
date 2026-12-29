@@ -334,6 +334,8 @@ priv struct BtWinModel {
     pinned: Option<u64> = .None,
     /// The same for Mission Control.
     pinned_card: Option<u64> = .None,
+    /// The whole text of the open field is selected.
+    field_all: bool = false,
     /// The shortcuts are listed with their pencils and crosses.
     edit_shortcuts: bool = false,
     groups: Vec<FtGroup> = [FtGroup { id: 0u64, name: "Main" }],
@@ -977,6 +979,8 @@ priv fn ch_symbol(
         // Windows has no picture for these names.
         let drawn: str = if std.os.target() is .MacOs { symbol.clone() } else { match symbol {
             "square.grid.2x2" => "rectangle.split.2x1.fill",
+            // Its own picture there is the same grid.
+            "sidebar.left" => "line.3.horizontal",
             "folder.badge.plus" => "folder",
             "bell.badge" => "bell",
             "display.2" => "terminal",
@@ -2170,7 +2174,24 @@ priv fn ch_palette_row(
     }
 }
 
-priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+/// Typed text and what follows it: the caret, or a highlight when all of it is selected.
+priv fn ch_typed(mut v: ui.View<BtMsg>, pal: ChPalette, key: str, text: str, size: f32, caret_h: f32, all: bool) {
+    let ink = ch_text_style(mut v, ch_ink(pal), size, ui.FACE_REGULAR)
+    if all && !text.is_empty() {
+        v.row("picked", ui.Box {
+            w: .Hug, h: .Hug, pad: ui.Insets.xy(2.0, 1.0),
+            style: v.style(ui.Style { bg: .Some(ch_accent(pal, 0.38)), corners: .Squircle, radius: 3.0 }),
+        }) { mut v => v.text(key, text, ink) }
+        return
+    }
+    if !text.is_empty() { v.text(key, text, ink) }
+    v.rect("caret", ui.Box {
+        w: .Fixed { pt: 1.5 }, h: .Fixed { pt: caret_h },
+        style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)), corners: .Capsule }),
+    })
+}
+
+priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32, all: bool) {
     v.row("search", ui.Box {
         h: .Fixed { pt: PALETTE_SEARCH_HEIGHT_PT }, align: .Center, gap: 10.0, pad: ui.Insets.xy(18.0, 0.0),
     }) { mut v =>
@@ -2193,9 +2214,7 @@ priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, car
                     ch_text_style(mut v, ch_muted(pal), 16.0, ui.FACE_REGULAR))
             } else {
                 let cells = (std.f32.max(9.5, card_w - 116.0) / 9.5).to_u64()
-                v.text("query", ui.tokens.fit(query, cells, .Left),
-                    ch_text_style(mut v, ch_ink(pal), 16.0, ui.FACE_REGULAR))
-                v.rect("caret", caret)
+                ch_typed(mut v, pal, "query", ui.tokens.fit(query, cells, .Left), 16.0, 19.0, all)
                 v.decorative()
             }
         }
@@ -2280,7 +2299,7 @@ priv fn bt_draw_palette(
                 v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
                     v.describe_dialog()
                     v.describe_label("Command Palette, ${count_label}")
-                    ch_palette_search(mut v, pal, query, card_w)
+                    ch_palette_search(mut v, pal, query, card_w, m.field_all)
                     ch_hairline_h(mut v, "search_line", pal, 0.14)
                     v.col("pal_list", ui.Box {
                         h: .Fixed { pt: list_h }, pad: ui.Insets.all(PALETTE_LIST_PADDING_PT),

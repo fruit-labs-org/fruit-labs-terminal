@@ -2795,6 +2795,7 @@ priv fn bt_reset_win_capture(mut win: BtWin) needs { ui.WindowHost } {
 }
 
 priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
+    win.model.field_all = false
     let pi: u64 = 0u64
     while pi < win.model.panes.len() {
         win.model.panes[pi].state.cancel_pointer()
@@ -4438,6 +4439,7 @@ priv fn bt_clipboard_preview(text: str) -> str {
 }
 
 priv fn bt_palette_append(mut win: BtWin, extra: str) {
+    if win.model.field_all { ft_field_clear(mut win.model) }
     let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
     match move prev {
         .Palette { query, .. } => {
@@ -5331,6 +5333,10 @@ priv fn bt_handle_overlay_event(
     if ev.kind == ui.engine.EV_KEY {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         let no_chord: bool = !mods.ctrl && !mods.alt && !mods.super_key
+        let cmd: bool = !mods.alt && !mods.shift && (if app.platform is .MacOs { mods.super_key && !mods.ctrl } else { mods.ctrl && !mods.super_key })
+        let (used, copied) = ft_field_key(mut app.wins[wi].model, ev.a, cmd)
+        if copied is .Some(t) { let _ = app.wins[wi].sh.clipboard_write(t) }
+        if used { return }
         if (app.wins[wi].model.overlay is .Rename { .. } | .Overview { .. }) && (ev.a == 118i32 || ev.a == 86i32) {
             let held: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
             if (held.super_key || held.ctrl) && !held.alt {

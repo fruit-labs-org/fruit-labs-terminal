@@ -2005,3 +2005,33 @@ test "a double click on the empty top bar asks for a bigger window, a click on a
         }
     }
 }
+
+test "select all works in every text field, and typing, deleting, copying and cutting follow it" {
+    provide { MultiPaneLayers } {
+        let mux: BtMux = BtMux.None
+        defer bt_mux_release(move mux)
+        let .Some(app) = dmtm_bt_app() else { assert false; return }
+        defer bt_consume_app(move app)
+        for kind in 0u64..3u64 {
+            for mac in [true, false] {
+                app.platform = if mac { .MacOs } else { .Other }
+                let cmd: u32 = 1u32
+                let other: u32 = 8u32
+                ft_open_overlay(mut app, 1u64, if kind == 0u64 { .Rename { target: .Group(0u64), text: "Group 2bE" } } else if kind == 1u64 { .Overview { selected: 0u64, find: "Group 2bE" } } else { .Palette { query: "Group 2bE", selected: 0u64 } })
+                let press = [(ui.engine.EV_KEY, other, 97i32, 0i32, "Group 2bE", false), (ui.engine.EV_KEY, cmd, 97i32, 0i32, "Group 2bE", true),
+                    (ui.engine.EV_KEY, cmd, 99i32, 0i32, "Group 2bE", true), (ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_RIGHT, 0i32, "Group 2bE", false),
+                    (ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_BACKSPACE, 0i32, "Group 2b", false), (ui.engine.EV_KEY, cmd, 97i32, 0i32, "Group 2b", true),
+                    (ui.engine.EV_TEXT, 0u32, 0i32, 83i32, "S", false), (ui.engine.EV_TEXT, 0u32, 0i32, 104i32, "Sh", false),
+                    (ui.engine.EV_KEY, cmd, 97i32, 0i32, "Sh", true), (ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_BACKSPACE, 0i32, "", false),
+                    (ui.engine.EV_KEY, cmd, 97i32, 0i32, "", false), (ui.engine.EV_TEXT, 0u32, 0i32, 83i32, "S", false),
+                    (ui.engine.EV_KEY, cmd, 97i32, 0i32, "S", true), (ui.engine.EV_KEY, cmd, 120i32, 0i32, "", false)]
+                for (ev, mods, a, b, text, all) in press {
+                    let _ = bt_handle_host_event(mut app, 1u64, dmtm_host_event(ev, mods, a, b), "", mux, 0u64)
+                    assert ft_field_text(app.wins[0u64].model).unwrap_or("closed") == text
+                    assert app.wins[0u64].model.field_all == all
+                }
+                ft_open_overlay(mut app, 1u64, .None)
+            }
+        }
+    }
+}
