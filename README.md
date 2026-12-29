@@ -21,6 +21,7 @@ Every file on the [release page](https://github.com/fruit-labs-org/fruit-labs-te
 ## What it does
 
 - **Status for every session.** A turning wheel means working, green means done, orange means it needs you. You can get a notification, too.
+- **Sessions name themselves** from the first command or chat message you type. It happens once; rename a session and your name stays. Passwords typed at a hidden prompt and lines that look like keys are never used.
 - **Quit without stopping your agents** (Mac and Linux). Sessions keep running and come back when you open the app again. Closing a session still ends it. They do not survive a restart of the computer.
 - **Drag sessions** in the sidebar to reorder them or move them to another group.
 - **Groups, tabs and splits.** One group per project, several tabs per session, search across all of them. The sidebar folds away.

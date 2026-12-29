@@ -142,6 +142,9 @@ priv struct FtPane {
     pty_fd: i32 = -1i32,
     /// Came back from the keeper, so what runs in it never stopped.
     attached: bool = false,
+    /// What is being typed here, and whether it has named the session once.
+    typed: AnLine = AnLine {},
+    named: bool = false,
 }
 
 /// Records output. Echo right after typing, focusing or resizing is not agent work.

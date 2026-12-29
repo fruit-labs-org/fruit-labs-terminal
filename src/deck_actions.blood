@@ -884,6 +884,7 @@ priv fn mc_execute(mut app: BtApp, call: McCall, mode: FtMcpMode, who: str, mux:
         let raw = std.bytes.Bytes.new()
         raw.push_str(call.text)
         app.wins[w].model.panes[pi].ft.last_input_ns = now_ns
+        ft_note_typed(mut app, win_id, app.wins[w].model.panes[pi].id, raw.view_of(), true)
         bt_send_pty_bytes(mut app, app.wins[w].model.panes[pi].mux_id, move raw, mux)
         return mc_ok("Sent.")
     }
@@ -892,6 +893,7 @@ priv fn mc_execute(mut app: BtApp, call: McCall, mode: FtMcpMode, who: str, mux:
         // The terminal wraps the text as a paste when the program asked for it, so new lines in it do not submit early.
         let bytes = app.wins[w].model.panes[pi].state.term.encode_paste(call.text)
         if call.enter { bytes.push_byte('\r') }
+        ft_note_typed(mut app, win_id, app.wins[w].model.panes[pi].id, bytes.view_of(), !call.enter)
         let label = ft_session_label(app.wins[w].model, t)
         bt_send_pty_bytes(mut app, app.wins[w].model.panes[pi].mux_id, move bytes, mux)
         bt_set_toast(mut app, win_id, "${who} typed in ${ch_truncate_utf8(label, 30u64)}", now_ns)

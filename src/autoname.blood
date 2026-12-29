@@ -1,0 +1,218 @@
+/// Names a session after the first thing typed into it that says what it is for (`namespace fruit`).
+namespace fruit
+
+priv const AN_MAX_TYPED: u64 = 400u64
+priv const AN_NAME_CHARS: u64 = 40u64
+priv const AN_SEEN_BYTES: u64 = 24u64
+
+/// The line being typed into one terminal, followed from the bytes sent to it.
+priv struct AnLine {
+    text: str = "",
+    /// History or cursor keys changed the line in a way the bytes do not show.
+    lost: bool = false,
+}
+
+priv fn an_put(mut line: AnLine, add: str) {
+    if line.text.len() < AN_MAX_TYPED { line.text.push(add) }
+}
+
+priv fn an_clear(mut line: AnLine) {
+    line.text = ""
+    line.lost = false
+}
+
+priv fn an_enter(mut line: AnLine, mut out: Vec<str>) {
+    if !line.lost && !line.text.is_empty() { out.push(line.text.clone()) }
+    an_clear(mut line)
+}
+
+/// Numbers of a control sequence: `13;2:3` is `[13, 2, 3]`. Empty places count as 0.
+priv fn an_numbers(params: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let n = 0u64
+    for k in 0..params.len() {
+        let b = params[k]
+        if b >= '0' && b <= '9' { if n < 10_000_000u64 { n = n * 10u64 + (b - '0').to_u64() } } else { out.push(n); n = 0u64 }
+    }
+    out.push(n)
+    out
+}
+
+/// A key sent in the extended keyboard protocol.
+priv fn an_key(mut line: AnLine, mut out: Vec<str>, code: u64, mods: u64) {
+    let held: u64 = if mods == 0u64 { 0u64 } else { mods - 1u64 }
+    let ctrl = (held & 4u64) != 0u64
+    if code == 13u64 {
+        if held == 0u64 { an_enter(mut line, mut out) } else { an_put(mut line, " ") }
+    } else if code == 127u64 {
+        line.text = bt_pop_utf8_scalar(line.text.clone())
+    } else if ctrl && (code == 99u64 || code == 117u64) {
+        an_clear(mut line)
+    } else if !ctrl && (held & 2u64) == 0u64 && code >= 32u64 && code < 57_344u64 {
+        an_put(mut line, std.text.from_scalar(code.to_u32()))
+    }
+}
+
+/// Follows `data` and returns the lines it submitted with Enter.
+priv fn an_feed(mut line: AnLine, data: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let pasting = false
+    let i = 0u64
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 27u8 {
+            if i + 1u64 >= n { break }
+            let kind = data[i + 1u64]
+            if kind == '[' {
+                let j = i + 2u64
+                while j < n && !(data[j] >= 64u8 && data[j] <= 126u8) { j += 1u64 }
+                if j >= n { break }
+                let end = data[j]
+                let nums = an_numbers(data[i + 2u64..j])
+                let private = i + 2u64 < j && (data[i + 2u64] == '<' || data[i + 2u64] == '?' || data[i + 2u64] == '>')
+                let next = j + 1u64
+                if private {} else if end == '~' && nums[0] == 200u64 {
+                    pasting = true
+                } else if end == '~' && nums[0] == 201u64 {
+                    pasting = false
+                } else if end == '~' && nums[0] == 27u64 && nums.len() > 2u64 {
+                    an_key(mut line, mut out, nums[2], nums[1])
+                } else if end == 'u' {
+                    // A key being let go says `:3`.
+                    if !(nums.len() > 2u64 && nums[2] == 3u64) { an_key(mut line, mut out, nums[0], if nums.len() > 1u64 { nums[1] } else { 0u64 }) }
+                } else if end == 'M' && j == i + 2u64 {
+                    next += 3u64
+                } else if end == 'A' || end == 'B' || end == 'C' || end == 'D' || end == 'H' || end == 'F' || end == '~' {
+                    line.lost = true
+                }
+                i = next
+            } else if kind == 'O' {
+                if i + 2u64 < n && data[i + 2u64] >= 'A' && data[i + 2u64] <= 'H' { line.lost = true }
+                i += 3u64
+            } else if kind == ']' || kind == 'P' || kind == '_' {
+                // A reply from the terminal, not typing.
+                let j = i + 2u64
+                while j < n && data[j] != 7u8 && data[j] != 27u8 { j += 1u64 }
+                i = if j < n && data[j] == 27u8 { j + 2u64 } else { j + 1u64 }
+            } else if kind == '\r' || kind == '\n' {
+                an_put(mut line, " ")
+                i += 2u64
+            } else {
+                line.lost = true
+                i += 2u64
+            }
+            continue
+        }
+        if b < 32u8 || b == 127u8 {
+            if pasting {
+                if b == '\r' || b == '\n' || b == '\t' { an_put(mut line, " ") }
+            } else if b == '\r' {
+                an_enter(mut line, mut out)
+            } else if b == '\n' {
+                an_put(mut line, " ")
+            } else if b == 127u8 || b == 8u8 {
+                line.text = bt_pop_utf8_scalar(line.text.clone())
+            } else if b == 3u8 || b == 21u8 {
+                an_clear(mut line)
+            } else if b == 23u8 {
+                while line.text.ends_with(" ") { line.text = bt_pop_utf8_scalar(line.text.clone()) }
+                while !line.text.is_empty() && !line.text.ends_with(" ") { line.text = bt_pop_utf8_scalar(line.text.clone()) }
+            } else if b == 14u8 || b == 16u8 || b == 18u8 {
+                line.lost = true
+            }
+            i += 1u64
+            continue
+        }
+        let j = i + 1u64
+        while j < n && data[j] >= 32u8 && data[j] != 127u8 { j += 1u64 }
+        an_put(mut line, std.text.from_utf8_lossy(data[i..j]))
+        i = j
+    }
+    out
+}
+
+/// Whether a line carries a key, token or password, so it must not end up in a name.
+priv fn an_secret(words: [str]) -> bool {
+    let hide_next = false
+    for i in 0..words.len() {
+        if hide_next { return true }
+        let low: str = std.text.ascii_lower_str(words[i].clone())
+        hide_next = low == "--password" || low == "--token" || low == "--api-key" || low == "--secret" || low == "bearer"
+        if wb_find(low, "=") is .Some(at) && at + 1u64 < low.len() {
+            let name: str = low[0u64..at].clone()
+            if name.contains("key") || name.contains("token") || name.contains("secret") || name.contains("pass") || name.contains("pwd") { return true }
+        }
+        let w: str = words[i].clone()
+        if w.len() >= 12u64 && (w.starts_with("sk-") || w.starts_with("ghp_") || w.starts_with("gho_") || w.starts_with("github_pat_") || w.starts_with("xox") || w.starts_with("AKIA") || w.starts_with("eyJ")) { return true }
+        // A long run of mixed letters and digits, not a path or an address.
+        if w.len() >= 20u64 {
+            let digit = false
+            let upper = false
+            let lower = false
+            let plain = true
+            for k in 0..w.len() {
+                let c = w.byte(k)
+                if c >= '0' && c <= '9' { digit = true } else if c >= 'A' && c <= 'Z' { upper = true } else if c >= 'a' && c <= 'z' { lower = true } else if c == '/' || c == '.' || c >= 128u8 { plain = false }
+            }
+            if plain && digit && ((upper && lower) || (w.len() >= 32u64 && (upper || lower))) { return true }
+        }
+    }
+    false
+}
+
+priv fn an_is_agent(word: str) -> bool {
+    for i in 0..FT_AGENTS.len() { if FT_AGENTS[i].command == word { return true } }
+    false
+}
+
+/// The name a submitted line gives a session, if it says what the session is for.
+priv fn an_name(typed: str, in_agent: bool) -> Option<str> {
+    // Shells keep a line that starts with a space out of history: leave it alone.
+    if typed.starts_with(" ") { return .None }
+    let words: Vec<str> = Vec.new<str>()
+    for w in std.text.split(ft_plain(typed).trim(), " ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words.len() == 0u64 || an_secret(words.view_of()) { return .None }
+    let text = ""
+    for i in 0..words.len() { if i > 0u64 { text.push(" ") }; text.push(words[i]) }
+    let first: str = words[0].clone()
+    // Commands for the agent itself: `/model`, `/clear`.
+    if first.starts_with("/") && !first[1u64..first.len()].contains("/") { return .None }
+    if !in_agent {
+        let base: str = ft_base_name(first)
+        if an_is_agent(base) {
+            // Starting an agent says nothing yet, unless the question comes with it.
+            let from = wb_find(text, "\"")?
+            let rest: str = text[from + 1u64..text.len()].clone()
+            let to = wb_find(rest, "\"")?
+            text = rest[0u64..to].trim().clone()
+        } else if base == "cd" || base == "ls" || base == "ll" || base == "la" || base == "clear" || base == "pwd" || base == "history" || base == "reset" || base == "source" || base == "which" || base == "whoami" || base == "logout" || base == "fg" || base == "bg" || base == "jobs" {
+            return .None
+        }
+    }
+    let low: str = std.text.ascii_lower_str(text.clone())
+    if low == "yes" || low == "yep" || low == "okay" || low == "sure" || low == "continue" || low == "exit" || low == "quit" { return .None }
+    if text.len() < 3u64 { return .None }
+    let letters = false
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 128u8 { letters = true }
+    }
+    if !letters { return .None }
+    .Some(ch_truncate_utf8(dm_redact_urls(text), AN_NAME_CHARS))
+}
+
+priv fn an_squeeze(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() { let b = text.byte(i); if b != ' ' { out.push_byte(b) } }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Whether the start of a typed line shows on the screen. A hidden password never does.
+/// The last letter is left out: its echo may not have arrived yet.
+priv fn an_shown(screen: str, typed: str) -> bool {
+    let needle: str = an_squeeze(bt_pop_utf8_scalar(typed.clone()))
+    let end = std.num.min(needle.len(), AN_SEEN_BYTES)
+    while end > 0u64 && !needle.is_char_boundary(end) { end -= 1u64 }
+    end >= 2u64 && an_squeeze(screen).contains(needle[0u64..end].clone())
+}

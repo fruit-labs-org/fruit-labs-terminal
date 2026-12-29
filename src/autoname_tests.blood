@@ -1,0 +1,56 @@
+namespace fruit
+
+priv fn an_typed_lines(text: str) -> Vec<str> {
+    let line = AnLine {}
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(text)
+    an_feed(mut line, raw.view_of())
+}
+
+test "a typed line is followed through editing keys, paste and the keyboard protocol" {
+    assert an_typed_lines("npm run dex\u{7f}v\r")[0] == "npm run dev"
+    assert an_typed_lines("wrong\u{3}fix the login page\r")[0] == "fix the login page"
+    assert an_typed_lines("build the old\u{17}new site\r")[0] == "build the new site"
+    assert an_typed_lines("\u{1b}[200~add a dark\nmode\u{1b}[201~\r")[0] == "add a dark mode"
+    assert an_typed_lines("fix the\u{1b}[13;2utests\u{1b}[13u")[0] == "fix the tests"
+    assert an_typed_lines("fix it\u{1b}\rnow\r")[0] == "fix it now"
+    // Focus and mouse reports and replies are not typing.
+    assert an_typed_lines("ma\u{1b}[I\u{1b}[<0;3;4Mke\u{1b}]11;rgb:0/0/0\u{7}\r")[0] == "make"
+    // History and cursor keys leave the line unknown; the next one counts again.
+    assert an_typed_lines("\u{1b}[A\r").len() == 0u64
+    let after = an_typed_lines("ab\u{1b}[Dc\rrun the tests\r")
+    assert after.len() == 1u64 && after[0] == "run the tests"
+    assert an_typed_lines("not yet").len() == 0u64
+}
+
+test "only a line that says what the session is for names it" {
+    assert an_name("npm run dev", false) == .Some("npm run dev")
+    assert an_name("  secretly typed", false) is .None
+    assert an_name("fix the   password reset page", true) == .Some("fix the password reset page")
+    assert an_name("claude", false) is .None
+    assert an_name("claude --continue", false) is .None
+    assert an_name("claude \"review the deploy script\"", false) == .Some("review the deploy script")
+    assert an_name("cd Developer", false) is .None
+    assert an_name("ls -la", false) is .None
+    assert an_name("/model", true) is .None
+    assert an_name("yes", true) is .None
+    assert an_name("2", true) is .None
+    assert an_name("/usr/local/bin/serve site", false) == .Some("/usr/local/bin/serve site")
+    let long = an_name("please make the checkout page work on small phones too", true)
+    assert long is .Some(name) && name.starts_with("please make the checkout") && name.len() < 50u64
+}
+
+test "keys and passwords never become a name" {
+    assert an_name("export OPENAI_API_KEY=abc123", false) is .None
+    assert an_name("curl -H \"Authorization: Bearer abc\" example.com", false) is .None
+    assert an_name("gh auth login --token abcd", false) is .None
+    assert an_name("use sk-proj-abcdefgh1234 for this", true) is .None
+    assert an_name("AbCdEf0123456789XyZw9876", true) is .None
+    assert an_name("open src/components/Header2Navigation.tsx", true) is .Some(_)
+}
+
+test "a line must be on the screen, so a hidden password cannot name" {
+    assert an_shown("$ npm run de\n", "npm run dev")
+    assert an_shown("| > fix the login   |\n|   page             |", "fix the login")
+    assert !an_shown("Password:\n", "hunter2secret")
+}

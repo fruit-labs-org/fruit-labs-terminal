@@ -241,6 +241,36 @@ priv fn ft_show_window(mut app: BtApp, win_id: u64) needs { ui.WindowHost } {
     }
 }
 
+/// Gives a session without a name one from the first line typed into it. Only once: after that
+/// the name is yours. `echoed` is false for text sent together with its Enter.
+priv fn ft_note_typed(mut app: BtApp, win_id: u64, pane: PaneId, data: [u8], echoed: bool) needs { ui.WindowHost } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }
+    if app.wins[wi].model.panes[pi].state.is_password_input() {
+        an_clear(mut app.wins[wi].model.panes[pi].ft.typed)
+        return
+    }
+    let lines = an_feed(mut app.wins[wi].model.panes[pi].ft.typed, data)
+    if lines.len() == 0u64 || app.wins[wi].model.panes[pi].ft.named { return }
+    let .Some(found) = ly_find_pane(app.wins[wi].model.ws, pane) else { return }
+    let (start, _) = ft_span(app.wins[wi].model.ws, found.tab_idx)
+    if app.wins[wi].model.ws.tabs[start].title is .Some(t) && !t.is_empty() { return }
+    let screen = ""
+    let term = app.wins[wi].model.panes[pi].state.term
+    for r in 0..term.size().rows { screen.push(term.row_text(r)); screen.push("\n") }
+    let in_agent = app.wins[wi].model.panes[pi].ft.agent is .Some(_)
+    for i in 0..lines.len() {
+        if echoed && !an_shown(screen, lines[i]) { continue }
+        if an_name(lines[i], in_agent) is .Some(name) {
+            let _ = ly_rename_tab(mut app.wins[wi].model.ws, start, .Some(name))
+            app.wins[wi].model.panes[pi].ft.named = true
+            app.wins[wi].model.dirty = true
+            bt_sync_native_title(mut app.wins[wi])
+            return
+        }
+    }
+}
+
 priv fn ft_type(mut app: BtApp, win_id: u64, pane: PaneId, text: str, mux: view BtMux) needs { pty.PtySys, std.os.Libc, std.Log } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { return }

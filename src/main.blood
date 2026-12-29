@@ -3219,6 +3219,7 @@ priv fn bt_dispatch_pane_actions(
                 if from_user {
                     app.wins[wi].model.panes[pi].ft.last_input_ns = now_ns
                     ft_look(mut app.wins[wi].model.panes[pi].ft)
+                    ft_note_typed(mut app, win_id, pane_id, bytes.view_of(), true)
                     ft_broadcast(mut app, win_id, pane_id, bytes, mux)
                 }
                 bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
