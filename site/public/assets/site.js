@@ -61,7 +61,7 @@ const ACT = {
   grp: () => { S.groups.push({ name: `Group ${S.groups.length + 1}`, color: ['#5fcb7a', '#5aa9ff', '#c77dff'][S.groups.length % 3], items: [] }); S.over = false; toast('Groups keep projects apart'); }, cmd: () => toast('Every command, one search'), theme: () => theme(((theme.i || 0) + 1) % THEMES.length),
 };
 const answer = (t) => { const s = now(); s.out[0] = s.out[0].replace(/<span class="y">\?[\s\S]*/, `<span class="g">●</span> ${t}\n`); s.st = 'run'; show(); setTimeout(() => { s.st = S.sel === s.id ? 'idle' : 'done'; s.out[0] += '\n  All tests pass. Done.'; S.hint = 'That is the whole idea: orange, you answer, it carries on.'; show(); }, 2200); };
-const SAY = { help: 'Try: ls, theme, clear', ls: 'grapes.png  menu.pdf  notes.md  src', 'fruit-terminal --version': 'fruit-terminal 0.1.2', whoami: 'you' };
+const SAY = { help: 'Try: ls, theme, clear', ls: 'grapes.png  menu.pdf  notes.md  src', 'fruit-terminal --version': 'fruit-terminal 0.1.4', whoami: 'you' };
 const run = (c) => { const s = now(); const p = `<span class="d">~/work/api</span> <span class="g">❯</span> ${esc(c)}\n`; typed = ''; if (c === 'clear') s.hist = ''; else if (c === 'theme') { s.hist += p; ACT.theme(); s.hist += `<span class="d">${THEMES[theme.i][0]}</span>\n`; } else s.hist += p + (c ? (SAY[c] ? SAY[c] : `<span class="r">not in this demo:</span> ${esc(c)}`) + '\n' : ''); show(); };
 el.addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) { e.preventDefault(); ACT[b.dataset.act]?.(b.dataset.v); } });
 el.addEventListener('input', (e) => { if (e.target.matches('[data-find]')) { S.find = e.target.value; show(); } });
