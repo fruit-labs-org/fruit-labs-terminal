@@ -27,7 +27,7 @@ export function windowHTML(st) {
     ? `<div class="tabs">${st.tabs.map((t, i) => `<button class="${i === st.tab ? 'on' : ''}" data-act="tab" data-v="${i}">${esc(t)}${i ? `<u data-act="shut" data-v="${i}">${ICON.x}</u>` : ''}</button>`).join('')}</div>`
     : `<div class="ttl">${esc(st.tabs?.[0] || 'Fruit Terminal')}</div>`;
   const B = (a, i, l) => `<button data-act="${a}" aria-label="${l}" title="${l}">${ICON[i]}</button>`;
-  return `<div class="bar"><span class="lights"><i></i><i></i><i></i></span>${tabs}<div class="tools">${B('new', 'plus', 'New session')}${B('web', 'globe', 'Open browser')}${B('right', 'right', 'Split right')}${B('downs', 'down', 'Split down')}${B('big', 'expand', 'Expand window')}${B('cmd', 'cmd', 'Commands')}${B('theme', 'gear', 'Next theme')}</div></div>
+  return `<div class="bar"><span class="lights"><i></i><i></i><i></i></span>${tabs}<div class="tools">${B('new', 'plus', 'New session')}${B('right', 'right', 'Split right')}${B('downs', 'down', 'Split down')}${B('big', 'expand', 'Expand window')}${B('cmd', 'cmd', 'Commands')}${B('theme', 'gear', 'Next theme')}</div></div>
 <div class="mid ${st.side === false ? 'noside' : ''}"><aside><div class="sh"><b>Sessions</b>${B('side', 'side', 'Shrink sidebar')}${B('grid', 'grid', 'Mission Control')}${B('grp', 'folder', 'New group')}${B('new', 'plus', 'New session')}</div>
 <label class="find">${ICON.find}${st.live ? `<input data-find placeholder="Search sessions" value="${esc(st.find || '')}" aria-label="Search sessions in the demo">` : `<span class="${q ? '' : 'ph'}">${esc(st.find || 'Search sessions')}</span>`}</label>
 <div class="list">${groups || '<p class="none">No session found</p>'}</div>

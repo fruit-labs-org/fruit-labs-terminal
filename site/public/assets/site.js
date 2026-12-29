@@ -39,15 +39,14 @@ const S = {
       { id: 'e', ic: 'S', name: 'Shell', st: 'idle', dir: 'api', mem: '9 MB', tabs: ['Shell'], out: [''], hist: 'Type <b>help</b> and press Enter.\n' }] }],
 };
 const el = $('#demo'), all = () => S.groups.flatMap((g) => g.items), now = () => all().find((s) => s.id === S.sel);
-const PAGE = { web: `<div class="web"><div class="ad">‹ › ↻ <span>localhost:3000/checkout</span></div><div class="pg shop"><b>Peach &amp; Plum</b><h5>Your basket</h5><p>2 × Alphonso mango <i>₹480</i></p><p>1 × Black grapes <i>₹160</i></p><p class="t">Total <i>₹640</i></p><u>Pay now</u></div></div>` };
 let typed = '', n = 0;
-const pane = (s) => { const o = s.out[s.t || 0] ?? ''; if (o.startsWith('<div class="web"')) return o.replace('class="web"', 'class="pane web"'); return `<div class="pane" ${s.hist != null && !s.t ? 'tabindex="0" data-shell aria-label="Demo shell. Type a command."' : ''}>${s.hist != null && !s.t ? s.hist + `<span class="d">~/work/api</span> <span class="g">❯</span> ${esc(typed)}` : o}${s.st === 'ask' ? '' : cur}</div>`; };
+const pane = (s) => { const o = s.out[s.t || 0] ?? ''; return `<div class="pane" ${s.hist != null && !s.t ? 'tabindex="0" data-shell aria-label="Demo shell. Type a command."' : ''}>${s.hist != null && !s.t ? s.hist + `<span class="d">~/work/api</span> <span class="g">❯</span> ${esc(typed)}` : o}${s.st === 'ask' ? '' : cur}</div>`; };
 const show = () => {
   const s = now(), keep = document.activeElement, f = keep?.matches?.('#demo [data-find]') ? keep.selectionStart : -1, sh = keep?.matches?.('#demo [data-shell]');
   S.tabs = s.tabs; S.tab = s.t || 0; all().forEach((x) => { x.n = x.tabs.length; });
   S.body = pane(s) + (S.split ? '<div class="pane"><span class="d">~/work/shop</span> <span class="g">❯</span> </div>' : '');
   el.innerHTML = windowHTML(S); if (f >= 0) { const i = $('[data-find]', el); i.focus(); i.setSelectionRange(f, f); } if (sh) $('[data-shell]', el)?.focus({ preventScroll: true });
-  const w = all().filter((x) => x.st === 'ask').length; $('#hint').textContent = w ? 'One session is orange. It is waiting for you. Click it.' : S.hint || 'Nothing is waiting for you now. Try the globe, the split buttons or Mission Control.';
+  const w = all().filter((x) => x.st === 'ask').length; $('#hint').textContent = w ? 'One session is orange. It is waiting for you. Click it.' : S.hint || 'Nothing is waiting for you now. Try the split buttons, a new session or Mission Control.';
 };
 const toast = (t) => { S.toast = t; show(); clearTimeout(toast.t); toast.t = setTimeout(() => { S.toast = ''; show(); }, 1800); };
 const theme = (i) => { const [name, fg, bg, cu, a] = THEMES[i], d = $$('.ft'); d.forEach((e) => { const v = { bg: '#' + bg, fg: '#' + fg, cur: '#' + cu, red: '#' + a[1], ok: '#' + a[2], warn: '#' + a[3], blue: '#' + a[4], vio: '#' + a[5], side: `color-mix(in srgb,#${fg} 6%,#${bg})`, sel: `color-mix(in srgb,#${fg} 15%,#${bg})`, dim: `color-mix(in srgb,#${fg} 62%,#${bg})` }; for (const k in v) e.style.setProperty('--' + k, v[k]); }); theme.i = i; $('#tname').textContent = name; $$('#themes button').forEach((b, k) => b.setAttribute('aria-pressed', k === i)); };
@@ -57,14 +56,13 @@ const ACT = {
   tab: (v) => { now().t = +v; show(); }, shut: (v) => { const s = now(); s.tabs.splice(+v, 1); s.out.splice(+v, 1); s.t = 0; show(); },
   yes: () => answer('Deleted 3 files.'), no: () => answer('Kept them. Nothing changed.'),
   new: () => open('S', 'New session'), agent: (v) => { const N = { C: 'Claude Code', X: 'Codex', O: 'OpenCode', R: 'Cursor Agent' }; open(v, N[v], `<span class="d">~/work/shop</span> <span class="p">main</span>\n<span class="g">❯</span> ${N[v]}\n\n  Hello. What shall we build today?`); },
-  web: () => { const s = now(); s.tabs.push('Browser'); s.out.push(PAGE.web); s.t = s.tabs.length - 1; show(); },
   right: () => { S.split = S.split === 'h' ? '' : 'h'; show(); }, downs: () => { S.split = S.split === 'v' ? '' : 'v'; show(); },
   big: () => el.parentElement.classList.toggle('big'), side: () => { S.side = !S.side; show(); }, grid: () => { S.over = !S.over; show(); },
   grp: () => { S.groups.push({ name: `Group ${S.groups.length + 1}`, color: ['#5fcb7a', '#5aa9ff', '#c77dff'][S.groups.length % 3], items: [] }); S.over = false; toast('Groups keep projects apart'); }, cmd: () => toast('Every command, one search'), theme: () => theme(((theme.i || 0) + 1) % THEMES.length),
 };
 const answer = (t) => { const s = now(); s.out[0] = s.out[0].replace(/<span class="y">\?[\s\S]*/, `<span class="g">●</span> ${t}\n`); s.st = 'run'; show(); setTimeout(() => { s.st = S.sel === s.id ? 'idle' : 'done'; s.out[0] += '\n  All tests pass. Done.'; S.hint = 'That is the whole idea: orange, you answer, it carries on.'; show(); }, 2200); };
-const SAY = { help: 'Try: ls, open grapes.png, browse, theme, clear', ls: 'grapes.png  menu.pdf  notes.md  src', 'fruit-terminal --version': 'fruit-terminal 0.1.0', whoami: 'you' };
-const run = (c) => { const s = now(); const p = `<span class="d">~/work/api</span> <span class="g">❯</span> ${esc(c)}\n`; typed = ''; if (c === 'clear') s.hist = ''; else if (c === 'browse') { s.hist += p; return ACT.web(); } else if (c === 'theme') { s.hist += p; ACT.theme(); s.hist += `<span class="d">${THEMES[theme.i][0]}</span>\n`; } else if (/^open /.test(c)) { s.hist += p; s.tabs.push(esc(c.slice(5))); s.out.push('<div class="web"><div class="pg art"><img src="/favicon.svg" alt="The Fruit Terminal logo"></div></div>'); s.t = s.tabs.length - 1; } else s.hist += p + (c ? (SAY[c] ? SAY[c] : `<span class="r">not in this demo:</span> ${esc(c)}`) + '\n' : ''); show(); };
+const SAY = { help: 'Try: ls, theme, clear', ls: 'grapes.png  menu.pdf  notes.md  src', 'fruit-terminal --version': 'fruit-terminal 0.1.0', whoami: 'you' };
+const run = (c) => { const s = now(); const p = `<span class="d">~/work/api</span> <span class="g">❯</span> ${esc(c)}\n`; typed = ''; if (c === 'clear') s.hist = ''; else if (c === 'theme') { s.hist += p; ACT.theme(); s.hist += `<span class="d">${THEMES[theme.i][0]}</span>\n`; } else s.hist += p + (c ? (SAY[c] ? SAY[c] : `<span class="r">not in this demo:</span> ${esc(c)}`) + '\n' : ''); show(); };
 el.addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) { e.preventDefault(); ACT[b.dataset.act]?.(b.dataset.v); } });
 el.addEventListener('input', (e) => { if (e.target.matches('[data-find]')) { S.find = e.target.value; show(); } });
 el.addEventListener('keydown', (e) => { if (!e.target.matches('[data-shell]') || e.metaKey || e.ctrlKey || e.altKey) return; if (e.key === 'Enter') run(typed.trim()); else if (e.key === 'Backspace') { typed = typed.slice(0, -1); show(); } else if (e.key.length === 1) { typed += e.key; show(); } else return; e.preventDefault(); });
