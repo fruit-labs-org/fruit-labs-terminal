@@ -942,6 +942,7 @@ priv fn ft_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { FtMacSys, 
         app.deck.expand = .None
         ft_expand_window(mut app, id, by_title)
     }
+    ft_take_drops(mut app, mux, now_ns)
     ft_run_due(mut app, mux, now_ns)
     if app.deck.last_sample_ns == 0u64 || now_ns.saturating_sub(app.deck.last_sample_ns) >= FT_SAMPLE_NS {
         app.deck.last_sample_ns = now_ns
@@ -977,6 +978,70 @@ priv fn ft_prune_model(mut m: BtWinModel) {
     ft_prune_groups(m.ws, mut groups)
     m.groups = move groups
     if m.groups.len() != before { m.dirty = true }
+}
+
+/// How a dropped file is typed: ready for the shell, or empty for a name that could act as keys.
+priv fn ft_drop_word(path: str, on_windows: bool) -> str {
+    let bytes = std.bytes.of_str(path)
+    let plain = true
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 { return "" }
+        let safe = b >= 128u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 47u8 || b == 46u8 || b == 45u8 || b == 95u8 || b == 58u8 || b == 43u8 || b == 44u8 || b == 64u8 || (on_windows && b == 92u8)
+        if !safe {
+            plain = false
+            if !on_windows { out.push(92u8) }
+        }
+        out.push(b)
+    }
+    if on_windows { return if plain { path.clone() } else { "\"${path}\"" } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The text a drop types: paths with a space after each one, or dragged text as it is.
+priv fn ft_drop_text(data: [u8], on_windows: bool) -> str {
+    if data.len() < 2u64 { return "" }
+    if data[0] != 102u8 { return std.text.from_utf8_lossy(data[1u64..data.len()]) }
+    let out = ""
+    let from = 1u64
+    for i in 1u64..data.len() {
+        if data[i] != 0u8 { continue }
+        let word = ft_drop_word(std.text.from_utf8_lossy(data[from..i]), on_windows)
+        if !word.is_empty() { out = "${out}${word} " }
+        from = i + 1u64
+    }
+    out
+}
+
+/// Types what was dropped on a window into the pane under the pointer.
+priv fn ft_drop_into(mut app: BtApp, win_id: u64, x: f32, y: f32, text: str, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if text.is_empty() || !(app.wins[wi].model.overlay is .None) { return }
+    let res = ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), BT_DIVIDER_PT)
+    if bt_hit_pane(res.panes.view_of(), x, y) is .Some(pr) && ly_active_pane(app.wins[wi].model.ws) != .Some(pr.pane) {
+        if ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) { bt_sync_window_layout(mut app, win_id, mux, now_ns, false) }
+    }
+    bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(text.clone()), mux, now_ns)
+}
+
+priv fn ft_take_drops(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { FtMacSys, ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    if app.is_headless || !(std.os.target() is .MacOs | .Windows) { return }
+    for w in 0..app.wins.len() {
+        let host = app.wins[w].sh.host_handle()
+        if host == 0u64 { continue }
+        if !app.wins[w].drop_ready { app.wins[w].drop_ready = FtMacSys.drop_enable(host) != 0u32 }
+        loop {
+            let size = FtMacSys.drop_size(host)
+            if size == 0u64 { break }
+            let data = Vec.filled<u8>(size, 0u8)
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            if FtMacSys.drop_take(host, mut x, mut y, mut data, size) != size { break }
+            ft_drop_into(mut app, app.wins[w].model.win_id, x, y, ft_drop_text(data.view_of(), std.os.target() is .Windows), mux, now_ns)
+        }
+    }
 }
 
 /// Runs once before the first window opens.

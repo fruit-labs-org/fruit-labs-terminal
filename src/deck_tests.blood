@@ -178,3 +178,19 @@ test "a quiet screen that waits for an answer is told from one that is done" {
     let none: [str; 0] = []
     assert ft_asks(none, true) == .Nothing
 }
+
+test "a dropped file is typed so that the shell reads one name" {
+    assert ft_drop_word("/Users/me/a-b_1.png", false) == "/Users/me/a-b_1.png"
+    assert ft_drop_word("/Users/me/Shot 1 (2).png", false) == "/Users/me/Shot\\ 1\\ \\(2\\).png"
+    assert ft_drop_word("/tmp/$(id)'s;x", false) == "/tmp/\\$\\(id\\)\\'s\\;x"
+    assert ft_drop_word("/tmp/படம்.png", false) == "/tmp/படம்.png"
+    assert ft_drop_word("/tmp/a\nb", false) == ""
+    assert ft_drop_word("C:\\a\\b.png", true) == "C:\\a\\b.png"
+    assert ft_drop_word("C:\\My Files\\b.png", true) == "\"C:\\My Files\\b.png\""
+}
+
+test "a drop holds several files or text" {
+    assert ft_drop_text(std.bytes.of_str("f/a b\x00/c\x00").view_of(), false) == "/a\\ b /c "
+    assert ft_drop_text(std.bytes.of_str("thello you").view_of(), false) == "hello you"
+    assert ft_drop_text(std.bytes.of_str("f").view_of(), false) == ""
+}

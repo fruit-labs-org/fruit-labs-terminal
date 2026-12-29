@@ -4,5 +4,15 @@
   Strict-Transport-Security: max-age=31536000
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
-/assets/*
+/assets/*.css
+  Cache-Control: no-cache
+/assets/*.js
+  Cache-Control: no-cache
+/assets/*.woff2
+  Cache-Control: public, max-age=3600
+/assets/*.mp4
+  Cache-Control: public, max-age=3600
+/assets/*.png
+  Cache-Control: public, max-age=3600
+/assets/*.jpg
   Cache-Control: public, max-age=3600

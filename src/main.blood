@@ -2028,6 +2028,8 @@ priv struct BtWin {
     /// The last press on the empty top bar, for double clicks.
     bar_click_ns: u64 = 0u64,
     bar_click_x: f32 = 0.0,
+    /// Files can be dropped on this window.
+    drop_ready: bool = false,
     /// The drag moves the sidebar edge, not a split.
     drag_side: bool = false,
     drag_split: Option<SplitId> = .None,
